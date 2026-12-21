@@ -416,7 +416,6 @@
         }
       },
       "server_stats": {
-        "omlx_file": "/Users/macky/.gemini/antigravity/brain/b2118f6d-f345-4188-b9ee-4c4bca4f7d6c/scratch/bias_fix_work/m_stage3/omlx/__init__.py",
         "active_mb": 19896.56,
         "peak_mb": 20706.8,
         "tree_stats": {

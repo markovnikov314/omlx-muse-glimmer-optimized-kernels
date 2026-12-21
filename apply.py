@@ -10,7 +10,7 @@ Usage:
   python3 apply.py --stage 2              # Apply Patches 01 + 02 (+ Muse Glimmer/DFlash2 fusion)
   python3 apply.py --stage 3              # Apply Patches 01 + 02 + 03 (full stack, default)
   python3 apply.py --tree-only            # Apply ONLY GPU Speculative Tree Verify on stock oMLX
-  python3 apply.py --revert               # Restore byte-exact stock oMLX 0.8.7 backups
+  python3 apply.py --revert               # Restore byte-exact backed-up oMLX 0.8.7 files
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import argparse
 import glob
 import hashlib
 import importlib.util
+import json
 import pathlib
 import py_compile
 import shutil
@@ -28,6 +29,7 @@ import sys
 REPO_ROOT = pathlib.Path(__file__).resolve().parent
 PATCH_DIR = REPO_ROOT / "patches"
 DEFAULT_BACKUP_DIR = pathlib.Path.home() / ".omlx-turbo-backups" / "0.8.7"
+META_FILENAME = ".backup_meta.json"
 
 # rel_path -> (stock_omlx_0_8_7_sha256_prefix, full_patched_sha256_prefix)
 MANIFEST: dict[str, tuple[str, str]] = {
@@ -37,12 +39,12 @@ MANIFEST: dict[str, tuple[str, str]] = {
         "47ffa08711370990",
         "55cbc7d379e5fd22",
     ),
-    "speculative/dflash/variants.py": ("7aefa53940948751", "531c0f0eeace7b60"),
+    "speculative/dflash/variants.py": ("7aefa53940948751", "11cb560d854f145e"),
     "speculative/dflash/depth.py": ("3db75d4056c346fe", "745207bfe0c9994c"),
-    "speculative/dflash/vocabulary.py": ("13ea7e5ec3e61fe4", "f8a9d4f6eb35beb6"),
-    "speculative/dflash/kernels.py": ("9231ef623a5e71fc", "2d1fb2d3cb910af7"),
-    "speculative/dflash/selection.py": ("3f5dcfd0f92924e4", "bae7859d16f03e5c"),
-    "patches/mlx_lm_mtp/batch_generator.py": ("3f316738584e1e44", "34e29858a86af5ec"),
+    "speculative/dflash/vocabulary.py": ("13ea7e5ec3e61fe4", "4c3b9f7f8b358c26"),
+    "speculative/dflash/kernels.py": ("9231ef623a5e71fc", "68d6a014dc70e5ab"),
+    "speculative/dflash/selection.py": ("3f5dcfd0f92924e4", "65a3f80fdff4bc6c"),
+    "patches/mlx_lm_mtp/batch_generator.py": ("3f316738584e1e44", "9fdd584f7014e179"),
 }
 
 STAGES: dict[int, list[str]] = {
@@ -114,34 +116,108 @@ def inspect_status(omlx_dir: pathlib.Path) -> tuple[int, int, int]:
     return stock, patched, other
 
 
+def _snapshot_files(omlx_dir: pathlib.Path) -> dict[str, bytes]:
+    snap: dict[str, bytes] = {}
+    for rel in MANIFEST:
+        fp = omlx_dir / rel
+        if not fp.is_file():
+            raise FileNotFoundError(f"Missing target file before operation: {fp}")
+        snap[rel] = fp.read_bytes()
+    return snap
+
+
+def _restore_snapshot(omlx_dir: pathlib.Path, snap: dict[str, bytes]) -> None:
+    for rel, data in snap.items():
+        dst = omlx_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(data)
+
+
 def backup_originals(omlx_dir: pathlib.Path, backup_dir: pathlib.Path) -> None:
+    resolved_dir = str(omlx_dir.resolve())
+    meta_path = backup_dir / META_FILENAME
+    current_hashes = {rel: sha16(omlx_dir / rel) for rel in MANIFEST}
+
+    if backup_dir.exists():
+        existing_files = [rel for rel in MANIFEST if (backup_dir / rel).exists()]
+        if existing_files:
+            if len(existing_files) != len(MANIFEST):
+                sys.exit(
+                    f"ERROR: Incomplete backup directory at {backup_dir} "
+                    f"({len(existing_files)}/{len(MANIFEST)} files). "
+                    "Pass a clean --backup-dir or remove the partial backup."
+                )
+            if meta_path.exists():
+                meta = json.loads(meta_path.read_text())
+                if meta.get("omlx_dir") != resolved_dir:
+                    sys.exit(
+                        f"ERROR: Backup at {backup_dir} belongs to {meta.get('omlx_dir')}, "
+                        f"not {resolved_dir}. Pass a separate --backup-dir."
+                    )
+            backup_hashes = {rel: sha16(backup_dir / rel) for rel in MANIFEST}
+            if backup_hashes != current_hashes:
+                sys.exit(
+                    f"ERROR: Existing backup at {backup_dir} does not match the current files "
+                    f"in {resolved_dir}. Refusing to reuse a mismatched snapshot; pass a new --backup-dir."
+                )
+            print(f"Existing matching backups preserved untouched at {backup_dir}")
+            return
+
     backup_dir.mkdir(parents=True, exist_ok=True)
-    created = 0
     for rel in MANIFEST:
         src = omlx_dir / rel
         dst = backup_dir / rel
-        if not dst.exists():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            created += 1
-    if created:
-        print(f"Backed up {created} original file(s) to {backup_dir}")
-    else:
-        print(f"Existing backups preserved untouched at {backup_dir}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    meta_path.write_text(
+        json.dumps({"omlx_dir": resolved_dir, "hashes": current_hashes}, indent=2) + "\n"
+    )
+    print(f"Backed up {len(MANIFEST)} original file(s) to {backup_dir}")
 
 
 def revert_backups(omlx_dir: pathlib.Path, backup_dir: pathlib.Path) -> None:
     if not backup_dir.exists():
         sys.exit(f"ERROR: Backup directory not found: {backup_dir}")
-    restored = 0
+    meta_path = backup_dir / META_FILENAME
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text())
+        if meta.get("omlx_dir") and meta["omlx_dir"] != str(omlx_dir.resolve()):
+            sys.exit(
+                f"ERROR: Backup at {backup_dir} belongs to {meta['omlx_dir']}, "
+                f"not {omlx_dir.resolve()}; aborting revert."
+            )
+    # Pre-validate ALL backup files and read into memory before touching any target file.
+    payloads: dict[str, bytes] = {}
+    missing = [rel for rel in MANIFEST if not (backup_dir / rel).is_file()]
+    if missing:
+        sys.exit(
+            f"ERROR: Incomplete backup at {backup_dir}; missing {len(missing)} file(s): "
+            f"{', '.join(missing)}. No target files were modified."
+        )
     for rel in MANIFEST:
-        src = backup_dir / rel
-        dst = omlx_dir / rel
-        if not src.exists():
-            sys.exit(f"ERROR: Missing backup file {src}; aborting revert.")
-        shutil.copy2(src, dst)
-        restored += 1
-    print(f"Restored {restored} original stock files from {backup_dir}")
+        payloads[rel] = (backup_dir / rel).read_bytes()
+    if meta_path.exists():
+        expected = json.loads(meta_path.read_text()).get("hashes") or {}
+        for rel, exp_h in expected.items():
+            if rel in payloads:
+                got_h = hashlib.sha256(payloads[rel]).hexdigest()[:16]
+                if got_h != exp_h:
+                    sys.exit(
+                        f"ERROR: Corrupted backup file {backup_dir / rel} "
+                        f"(expected {exp_h}, got {got_h}). No target files were modified."
+                    )
+
+    pre_snap = _snapshot_files(omlx_dir)
+    try:
+        for rel, data in payloads.items():
+            dst = omlx_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+    except Exception as exc:
+        _restore_snapshot(omlx_dir, pre_snap)
+        sys.exit(f"ERROR during revert ({exc}); rolled back target files to pre-revert state.")
+
+    print(f"Restored {len(payloads)} original file(s) from {backup_dir}")
     print("Restart oMLX to take effect (e.g.: launchctl kickstart -k gui/$(id -u)/sh.brew.omlx)")
 
 
@@ -169,7 +245,7 @@ def main() -> None:
         "--stage",
         type=int,
         choices=[1, 2, 3],
-        default=3,
+        default=None,
         help="1=Compact NAX+SwiGLU, 2=+Muse Glimmer/DFlash2 fusion, 3=+GPU Tree Verify (default: 3)",
     )
     ap.add_argument(
@@ -182,6 +258,10 @@ def main() -> None:
     ap.add_argument("--revert", action="store_true", help="Restore backed-up stock oMLX files")
     ap.add_argument("--force", action="store_true", help="Allow patching non-0.8.7 checksums")
     args = ap.parse_args()
+
+    if args.tree_only and args.stage is not None:
+        sys.exit("ERROR: --tree-only cannot be combined with --stage.")
+    requested_stage = 3 if (not args.tree_only and args.stage is None) else args.stage
 
     omlx_dir = find_omlx_dir(args.omlx_dir)
     backup_dir = pathlib.Path(args.backup_dir).expanduser().resolve()
@@ -196,23 +276,24 @@ def main() -> None:
         return
 
     stock, patched, other = inspect_status(omlx_dir)
-    if patched == len(MANIFEST) and args.stage == 3:
-        print("\nAll 9 files are already at the full patched state. Nothing to do.")
+    if not args.tree_only and requested_stage == 3 and patched == len(MANIFEST):
+        print("\nAll 9 files are already at the full Stage 3 patched state. Nothing to do.")
         return
     if stock != len(MANIFEST) and not args.force:
+        mode_desc = "--tree-only" if args.tree_only else f"--stage {requested_stage}"
         sys.exit(
-            "\nERROR: Not all target files match stock oMLX 0.8.7 checksums. "
-            "Run --revert first if partially patched, or pass --force if porting to another 0.8.x version."
+            f"\nERROR: Cannot apply {mode_desc}: target files are not stock oMLX 0.8.7 "
+            f"(stock={stock}, full_patched={patched}, other={other}). "
+            "Run --revert first to restore stock 0.8.7, or pass --force if porting to another 0.8.x version."
         )
 
     patch_files = (
         [PATCH_DIR / "03_standalone_tree_only.patch"]
         if args.tree_only
-        else [PATCH_DIR / name for name in STAGES[args.stage]]
+        else [PATCH_DIR / name for name in STAGES[requested_stage]]
     )
     if args.dry_run:
-        if not args.tree_only and args.stage == 3:
-            # Combined patch tests all 9 files in one dry-run pass
+        if not args.tree_only and requested_stage == 3:
             run_patch(omlx_dir, PATCH_DIR / "combined_omlx_0.8.7.patch", dry_run=True)
             print("\nDRY-RUN OK: combined_omlx_0.8.7.patch applies cleanly to all 9 files.")
         else:
@@ -221,6 +302,7 @@ def main() -> None:
                 print(f"  DRY-RUN OK: {pf.name}")
         return
 
+    pre_snap = _snapshot_files(omlx_dir)
     backup_originals(omlx_dir, backup_dir)
     try:
         for pf in patch_files:
@@ -229,19 +311,24 @@ def main() -> None:
         for rel in MANIFEST:
             py_compile.compile(str(omlx_dir / rel), doraise=True)
         print("  Syntax-checked all 9 files: OK")
+        if not args.tree_only and requested_stage == 3 and not args.force:
+            _, patched_now, _ = inspect_status(omlx_dir)
+            if patched_now != len(MANIFEST):
+                raise RuntimeError(
+                    f"Post-patch SHA-256 verification failed ({patched_now}/{len(MANIFEST)} matched)"
+                )
     except Exception as exc:
-        print(f"\nERROR during patch/compile: {exc}\nRolling back automatically...")
-        revert_backups(omlx_dir, backup_dir)
+        print(f"\nERROR during patch/verify: {exc}\nRolling back automatically...")
+        _restore_snapshot(omlx_dir, pre_snap)
+        print("Rolled back all target files to pre-apply snapshot.")
         sys.exit(1)
 
-    if not args.tree_only and args.stage == 3:
-        _, patched_now, _ = inspect_status(omlx_dir)
-        assert patched_now == len(MANIFEST), "Post-patch checksum verification failed!"
+    if not args.tree_only and requested_stage == 3:
         print("\nSUCCESS: All 9 files patched and SHA-256 verified!")
     elif args.tree_only:
         print("\nSUCCESS: Applied standalone GPU Speculative Tree Verify cleanly!")
     else:
-        print(f"\nSUCCESS: Applied Stage {args.stage} cleanly!")
+        print(f"\nSUCCESS: Applied Stage {requested_stage} cleanly!")
 
     print("\nNext step: restart oMLX, e.g.:")
     print("  launchctl kickstart -k gui/$(id -u)/sh.brew.omlx")

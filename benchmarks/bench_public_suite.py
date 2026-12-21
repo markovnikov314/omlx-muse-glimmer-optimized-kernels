@@ -91,6 +91,7 @@ def call_chat(messages: list[dict], temp: float, max_tokens: int) -> dict:
 
     mtp = None
     decode_tps = usage.get("generation_tokens_per_second")
+    timing_source = "usage" if decode_tps is not None else None
     if os.path.exists(SERVER_LOG):
         with open(SERVER_LOG, "rb") as f:
             f.seek(log_pos)
@@ -111,24 +112,32 @@ def call_chat(messages: list[dict], temp: float, max_tokens: int) -> dict:
                     "accept_pct": float(m.group(6)),
                     "backbone_ms": bb,
                     "mtp_ms": float(m.group(8)),
+                    "sample_ms": float(m.group(9)),
                     "cache_ms": float(m.group(10)),
                     "ms_per_cyc": bb / max(1, cyc),
                 }
             m2 = re.search(r"generation:\s*([0-9.]+)\s*tok/s", line)
             if m2 and decode_tps is None:
                 decode_tps = float(m2.group(1))
+                timing_source = "server_log"
 
     comp_toks = int(usage.get("completion_tokens", 0))
     if decode_tps is None and mtp and mtp["backbone_ms"] > 0:
-        decode_tps = mtp["tokens"] / ((mtp["backbone_ms"] + mtp["mtp_ms"] + mtp["cache_ms"]) / 1000.0)
+        decode_ms = mtp["backbone_ms"] + mtp["mtp_ms"] + mtp["sample_ms"] + mtp["cache_ms"]
+        decode_tps = mtp["tokens"] / (decode_ms / 1000.0)
+        timing_source = "mtp_total"
     elif decode_tps is None:
         decode_tps = comp_toks / max(0.001, wall_s)
+        timing_source = "wall_fallback"
 
+    decode_s = comp_toks / decode_tps if (comp_toks > 0 and decode_tps > 0) else wall_s
     return {
         "prompt_tokens": int(usage.get("prompt_tokens", 0)),
         "completion_tokens": comp_toks,
         "wall_s": round(wall_s, 3),
+        "decode_s": round(decode_s, 3),
         "decode_tps": round(float(decode_tps), 2),
+        "timing_source": timing_source,
         "mtp": mtp,
         "reasoning": reasoning,
         "content": content,
@@ -191,19 +200,28 @@ def extract_gsm8k_answer(content: str) -> str:
 def summarize_records(records: list[dict]) -> dict:
     tot_tok = sum(r["completion_tokens"] for r in records)
     tot_wall = sum(r["wall_s"] for r in records)
+    tot_decode_s = sum(r.get("decode_s", r["wall_s"]) for r in records)
     mean_tps = sum(r["decode_tps"] for r in records) / max(1, len(records))
     mtps = [r["mtp"] for r in records if r.get("mtp")]
     tot_cyc = sum(m["cycles"] for m in mtps)
     tot_mtp_tok = sum(m["tokens"] for m in mtps)
     tot_bb = sum(m["backbone_ms"] for m in mtps)
+    sources: dict[str, int] = defaultdict(int)
+    for r in records:
+        sources[str(r.get("timing_source", "unknown"))] += 1
     return {
         "count": len(records),
+        "mtp_matched_count": len(mtps),
         "total_tokens": tot_tok,
         "total_wall_s": round(tot_wall, 2),
+        "total_decode_s": round(tot_decode_s, 2),
         "mean_decode_tps": round(mean_tps, 2),
-        "weighted_decode_tps": round(tot_mtp_tok / (tot_bb / 1000.0), 2) if tot_bb > 0 else round(mean_tps, 2),
+        "decode_weighted_tps": round(tot_tok / max(0.001, tot_decode_s), 2),
+        "wall_tps": round(tot_tok / max(0.001, tot_wall), 2),
+        "backbone_weighted_tps": round(tot_mtp_tok / (tot_bb / 1000.0), 2) if tot_bb > 0 else 0.0,
         "tau_tok_per_cyc": round(tot_mtp_tok / max(1, tot_cyc), 2) if tot_cyc else 0.0,
         "ms_per_cyc": round(tot_bb / max(1, tot_cyc), 2) if tot_cyc else 0.0,
+        "timing_sources": dict(sources),
     }
 
 

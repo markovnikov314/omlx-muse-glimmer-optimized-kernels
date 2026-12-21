@@ -6,7 +6,7 @@
  from typing import Any, Optional
  
  import mlx.core as mx
-@@ -16,6 +18,32 @@
+@@ -16,6 +18,31 @@
  from mlx_lm.models.rope_utils import initialize_rope
  
  from .config import TextConfig
@@ -35,11 +35,10 @@
 +    pos = positions if b == 1 else mx.tile(positions, (b,))
 +    yt = rope(xt, offset=pos)
 +    return yt.reshape(b, n, h, d).transpose(0, 2, 1, 3)
-+
  
  
  @mx.compile
-@@ -157,10 +185,19 @@
+@@ -157,10 +184,19 @@
          keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
          values = values.transpose(0, 2, 1, 3)
  
@@ -61,111 +60,10 @@
  
          if cache is not None:
              keys, values = cache.update_and_fetch(keys, values)
-@@ -249,6 +286,182 @@
+@@ -249,6 +285,81 @@
          if cache is None:
              cache = [None] * len(self.layers)
  
-+        tree_ctx = _TREE_VERIFY_CTX.get()
-+        if self.use_rope:
-+            offset = cache.offset if cache is not None else 0
-+            if tree_ctx is not None:
-+                positions = offset + tree_ctx[1]
-+                queries = _apply_tree_rope(self.rope, queries, positions)
-+                keys = _apply_tree_rope(self.rope, keys, positions)
-+            else:
-+                queries = self.rope(queries, offset=offset)
-+                keys = self.rope(keys, offset=offset)
-+
-+        if tree_ctx is not None and tree_ctx[2] is not None:
-+            tree_ctx[2].append((keys, values))
-+
-+        if cache is not None:
-+            keys, values = cache.update_and_fetch(keys, values)
-+
-+        output = scaled_dot_product_attention(
-+            queries,
-+            keys,
-+            values,
-+            cache=cache,
-+            scale=self.scale,
-+            mask=mask,
-+        )
-+        output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
-+        output = output * mx.sigmoid(gate_out if gate_out is not None else self.gate_proj(x))
-+        return self.o_proj(output)
-+
-+
-+class DecoderLayer(nn.Module):
-+    def __init__(self, args: TextConfig, layer_idx: int):
-+        super().__init__()
-+        self.self_attn = Attention(args, layer_idx)
-+        self.mlp = MLP(args)
-+        self.input_layernorm = CenteredRMSNorm(args.hidden_size, args.rms_norm_eps)
-+        self.post_attention_layernorm = CenteredRMSNorm(
-+            args.hidden_size, args.post_norm_eps
-+        )
-+        self.pre_feedforward_layernorm = CenteredRMSNorm(
-+            args.hidden_size, args.rms_norm_eps
-+        )
-+        self.post_feedforward_layernorm = CenteredRMSNorm(
-+            args.hidden_size, args.post_norm_eps
-+        )
-+        self.is_sliding = args.layer_types[layer_idx] == "sliding_attention"
-+
-+    def __call__(
-+        self,
-+        x: mx.array,
-+        mask: Optional[mx.array] = None,
-+        cache: Optional[Any] = None,
-+    ) -> mx.array:
-+        residual = x
-+        x = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
-+        residual, mlp_input = _prepare_mlp_input(
-+            residual,
-+            x,
-+            self.post_attention_layernorm.weight,
-+            self.pre_feedforward_layernorm.weight,
-+            self.post_attention_layernorm.eps,
-+            self.pre_feedforward_layernorm.eps,
-+        )
-+        return _finish_mlp(
-+            residual,
-+            self.mlp(mlp_input),
-+            self.post_feedforward_layernorm.weight,
-+            self.post_feedforward_layernorm.eps,
-+        )
-+
-+
-+class TextModel(nn.Module):
-+    def __init__(self, args: TextConfig):
-+        super().__init__()
-+        self.args = args
-+        self.embed_tokens = nn.Embedding(args.vocab_size, args.hidden_size)
-+        self.embed_norm = RMSNormNoScale(args.rms_norm_eps)
-+        self.layers = [DecoderLayer(args, idx) for idx in range(args.num_hidden_layers)]
-+        self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
-+        self.layer_types = args.layer_types
-+        self.sliding_window = args.sliding_window
-+
-+        self.full_attention_idx = self.layer_types.index("full_attention")
-+        self.sliding_attention_idx = (
-+            self.layer_types.index("sliding_attention")
-+            if "sliding_attention" in self.layer_types
-+            else None
-+        )
-+
-+    def __call__(
-+        self,
-+        inputs: Optional[mx.array],
-+        cache=None,
-+        inputs_embeds: Optional[mx.array] = None,
-+    ) -> mx.array:
-+        hidden_states = inputs_embeds
-+        if hidden_states is None:
-+            hidden_states = self.embed_norm(self.embed_tokens(inputs))
-+        if cache is None:
-+            cache = [None] * len(self.layers)
-+
 +        tree_ctx = _TREE_VERIFY_CTX.get()
 +        if tree_ctx is not None:
 +            anc_mask = tree_ctx[0]
@@ -257,7 +155,7 @@
              } else {
                  float lp = s - m - log(simd_sum(live ? exp(s - m) : 0.0f));
                  if (!live)
-@@ -190,6 +192,178 @@
+@@ -190,6 +192,185 @@
              source=_SELECT_SOURCE,
          )
      return _SELECT_KERNEL
@@ -273,6 +171,7 @@
 +    constexpr int MAX_SIB_PER_POS = 10;
 +
 +    float p_main[MAX_D];
++    float p_max[MAX_D];
 +    float reach[MAX_D];
 +    int sib_tok[MAX_D][MAX_SIB_PER_POS];
 +    float sib_prob[MAX_D][MAX_SIB_PER_POS];
@@ -281,11 +180,13 @@
 +    for (int p = 0; p < L; ++p) {
 +        int d_tok = drafts[p];
 +        float mp = -1.0f;
++        float rmax = -1.0f;
 +        int cnt = 0;
 +        for (int c = 0; c < K; ++c) {
 +            int cid = cand_ids[p * K + c];
 +            float lq = cand_logq[p * K + c];
 +            float prob = (lq > -30.0f && isfinite(lq)) ? exp(lq) : 0.0f;
++            if (cid >= 0 && prob > rmax) rmax = prob;
 +            if (cid == d_tok) {
 +                if (prob > mp) mp = prob;
 +                continue;
@@ -327,6 +228,7 @@
 +            }
 +        }
 +        p_main[p] = min(0.99f, mp >= 0.0f ? mp : 0.5f);
++        p_max[p] = min(0.99f, rmax >= 0.0f ? rmax : 0.5f);
 +        sib_cnt[p] = cnt;
 +    }
 +
@@ -346,7 +248,7 @@
 +    int n_sib = 0;
 +
 +    while (budget > 0) {
-+        float chain_gain = (next_p < L) ? (reach[next_p] * p_main[next_p] * 1.5f) : -1.0f;
++        float chain_gain = (next_p < L) ? (reach[next_p] * (STOCHASTIC ? p_max[next_p] : p_main[next_p]) * 1.5f) : -1.0f;
 +        int best_p = -1;
 +        float best_g = -1.0f;
 +        for (int p = 0; p < C; ++p) {
@@ -414,14 +316,16 @@
 +        }
 +    }
 +"""
-+_BUILD_TREE_KERNEL = None
++_BUILD_TREE_KERNELS: dict[bool, object] = {}
 +
 +
-+def build_spec_tree_kernel():
-+    global _BUILD_TREE_KERNEL
-+    if _BUILD_TREE_KERNEL is None:
-+        _BUILD_TREE_KERNEL = mx.fast.metal_kernel(
-+            name="omlx_build_spec_tree",
++def build_spec_tree_kernel(*, stochastic: bool = False):
++    key = bool(stochastic)
++    kern = _BUILD_TREE_KERNELS.get(key)
++    if kern is None:
++        prefix = f"    constexpr bool STOCHASTIC = {'true' if key else 'false'};\n"
++        kern = mx.fast.metal_kernel(
++            name="omlx_build_spec_tree_stochastic" if key else "omlx_build_spec_tree",
 +            input_names=["anchor", "drafts", "cand_ids", "cand_logq"],
 +            output_names=[
 +                "tree_tokens",
@@ -430,9 +334,10 @@
 +                "tree_anc",
 +                "tree_chain_len",
 +            ],
-+            source=_BUILD_TREE_SOURCE,
++            source=prefix + _BUILD_TREE_SOURCE,
 +        )
-+    return _BUILD_TREE_KERNEL
++        _BUILD_TREE_KERNELS[key] = kern
++    return kern
  
  
  _ATTENTION_STRIPES = 16
@@ -469,15 +374,17 @@
  
  
  def _sparse_q(candidates, logq, vocab, conf):
-@@ -225,6 +232,11 @@
+@@ -225,6 +232,13 @@
      extra = [] if conf is None else [conf]
      if isinstance(accept_lps, bg.SparseDraftQ):
          return accept_lps.arrays() + extra
 +    if isinstance(accept_lps, GreedyDraft):
++        prefix = []
 +        if accept_lps.ids is not None:
-+            extra.append(accept_lps.ids)
++            prefix.append(accept_lps.ids)
 +        if accept_lps.logq is not None:
-+            extra.append(accept_lps.logq)
++            prefix.append(accept_lps.logq)
++        return prefix + extra
      return list(accept_lps) + extra
  
  
@@ -492,12 +399,39 @@
  import time
  import weakref
  from collections import deque
-@@ -4973,6 +4975,294 @@
+@@ -4973,6 +4975,357 @@
          state.drafts = mx.array(shared_drafts, dtype=mx.uint32)
  
  
++def _parse_tree_min_chain(raw: Optional[str]) -> int:
++    if raw is None or raw == "":
++        return 8
++    try:
++        val = int(raw)
++    except (TypeError, ValueError) as exc:
++        raise ValueError(
++            f"OMLX_TREE_MIN_CHAIN must be an integer in [1, 15], got {raw!r}"
++        ) from exc
++    if not (1 <= val <= 15):
++        raise ValueError(
++            f"OMLX_TREE_MIN_CHAIN must be in [1, 15], got {val}"
++        )
++    return val
++
++
++def _tree_predraft_fits(drafter: Any, state: Any, write_rows: int) -> bool:
++    rows_map = getattr(drafter, "_rows", None)
++    pending = 0
++    if isinstance(rows_map, dict):
++        row = rows_map.get(getattr(state, "uid", None))
++        if row is not None:
++            pending = int(getattr(row, "pending_len", 0) or 0)
++    block_cap = int(getattr(drafter, "block_size", 0) or 0)
++    return block_cap <= 0 or (pending + int(write_rows)) <= block_cap
++
++
 +_TREE_VERIFY_ENABLED = os.environ.get("OMLX_TREE_VERIFY", "1") != "0"
-+_TREE_MIN_CHAIN = int(os.environ.get("OMLX_TREE_MIN_CHAIN", "8"))
++_TREE_MIN_CHAIN = _parse_tree_min_chain(os.environ.get("OMLX_TREE_MIN_CHAIN"))
 +_TREE_STATS = {
 +    "cycles": 0,
 +    "sib_hits": 0,
@@ -506,10 +440,10 @@
 +}
 +
 +
-+def _get_build_tree_kernel():
++def _get_build_tree_kernel(*, stochastic: bool = False):
 +    from omlx.speculative.dflash.kernels import build_spec_tree_kernel
 +
-+    return build_spec_tree_kernel()
++    return build_spec_tree_kernel(stochastic=stochastic)
 +
 +
 +def _tree_verify_ctx_for(model: Any):
@@ -701,36 +635,72 @@
 +        filtered = sampling_logits(combined_lp)
 +        density = filtered.astype(mx.float32)
 +        accept_rows = density - mx.logsumexp(density, axis=-1, keepdims=True)
-+    q_rows = mx.stack(_dense_q_rows(q15))
++    # Compute acceptance sparsely on (15, 16) without expanding a 15xV FP32 q matrix.
 +    idx = drafts15[:, None]
 +    p_at = mx.take_along_axis(accept_rows[:15], idx, axis=-1).squeeze(-1)
-+    q_at = mx.take_along_axis(q_rows, idx, axis=-1).squeeze(-1)
++    q_hit = q15.ids == idx
++    q_at = mx.where(
++        mx.any(q_hit, axis=-1),
++        mx.sum(mx.where(q_hit, q15.logq, 0.0), axis=-1),
++        -float("inf"),
++    )
 +    ratio = p_at - q_at
 +    u = mx.random.uniform(shape=(15,))
++    c_len = tree_chain_len[0]
 +    acc = mx.logical_or(ratio >= 0, mx.log(u) < ratio) & (
-+        mx.arange(15, dtype=mx.int32) < tree_chain_len[0]
++        mx.arange(15, dtype=mx.int32) < c_len
 +    )
 +    m_main = mx.cumprod(acc.astype(mx.int32)).sum().reshape(1)
-+    p_all = mx.exp(accept_rows[:15])
-+    res = mx.maximum(p_all - mx.exp(q_rows), 0.0)
-+    z = res.sum(axis=-1, keepdims=True)
-+    res_dist = mx.where(z > 0, res, p_all)
-+    res_samples = mx.random.categorical(mx.log(res_dist)).astype(mx.int32)
-+    if filtered is not None:
-+        row_bonus = mx.random.categorical(filtered).astype(mx.int32)
-+    else:
-+        row_bonus = mx.concatenate(
-+            [sampler(combined_lp[j : j + 1]).reshape(1) for j in range(16)]
-+        ).astype(mx.int32)
-+    return _resolve_tree_gpu_from_draws(
-+        m_main,
-+        res_samples,
-+        row_bonus,
-+        tree_tokens,
-+        tree_parents,
-+        tree_chain_len,
-+        mx.ones((1,), dtype=mx.int32),
++    m0 = m_main[0]
++    m_clamped = mx.minimum(m0, 14)
++
++    # Gather only the single rejection row m0 for residual sampling (1xV vs 15xV).
++    vocab = int(accept_rows.shape[-1])
++    p_row = mx.exp(mx.take(accept_rows, m_clamped, axis=0))
++    q_row_ids = mx.take(q15.ids, m_clamped, axis=0)
++    q_row_probs = mx.exp(mx.take(q15.logq, m_clamped, axis=0))
++    valid_q = (q_row_ids >= 0) & (q_row_ids < vocab)
++    safe_ids = mx.where(valid_q, q_row_ids, 0)
++    safe_probs = mx.where(valid_q, q_row_probs, 0.0)
++    q_dense_1 = mx.zeros((vocab,), dtype=mx.float32).at[safe_ids].add(safe_probs)
++    res = mx.maximum(p_row - q_dense_1, 0.0)
++    z = res.sum()
++    res_dist = mx.where(z > 0, res, p_row)
++    corr_tok = mx.random.categorical(mx.log(res_dist)).astype(mx.int32)
++
++    # Resolve sibling hit, then sample only the single winning bonus row (1xV vs 16xV).
++    node_idx = mx.arange(16, dtype=mx.int32)
++    leaf_hit = (
++        (node_idx > c_len)
++        & (m0 < c_len)
++        & (tree_parents == m0)
++        & (tree_tokens == corr_tok)
 +    )
++    any_hit = mx.any(leaf_hit)
++    hit_node = mx.where(any_hit, mx.argmax(leaf_hit.astype(mx.int32)), 0).astype(mx.int32)
++    m_final = (m0 + any_hit.astype(mx.int32)).reshape(1)
++    bonus_idx = mx.where(any_hit, hit_node, c_len)
++    if filtered is not None:
++        bonus_row = mx.take(filtered, bonus_idx, axis=0)
++        bonus_tok = mx.random.categorical(bonus_row).astype(mx.int32)
++    else:
++        bonus_row = mx.take(combined_lp, bonus_idx, axis=0)[None, :]
++        bonus_tok = sampler(bonus_row).reshape(()).astype(mx.int32)
++    emit_last = mx.where(any_hit | (m0 == c_len), bonus_tok, corr_tok).reshape(1)
++    host_arr = mx.concatenate(
++        [
++            m_main.astype(mx.int32),
++            m_final.astype(mx.int32),
++            tree_chain_len.astype(mx.int32),
++            hit_node.reshape(1).astype(mx.int32),
++            any_hit.astype(mx.int32).reshape(1),
++            emit_last.astype(mx.int32),
++            corr_tok.reshape(1).astype(mx.int32),
++            tree_tokens[1:].astype(mx.int32),
++            mx.ones((1,), dtype=mx.int32),
++        ]
++    )
++    return m_final, emit_last, hit_node, any_hit, host_arr
 +
 +
 +def _verify_stochastic_tree_gpu(
@@ -745,7 +715,7 @@
 +):
 +    drafts15, q15 = _pad_drafts_and_q_to_15(orig_drafts, orig_q)
 +    sparse_k = _sparse_top_k(sampler)
-+    if sparse_k:
++    if sparse_k and sparse_k < int(rows.shape[-1]):
 +        ids, logp = _sparse_support(rows, [sparse_k], [sampler], normalize=True)
 +        packet = _verify_on_support(ids, logp, drafts15, q15, limit=tree_chain_len)
 +        bonus_pos = mx.random.categorical(logp)
@@ -787,7 +757,7 @@
  def _run_verify_cycle_chain(
      gen_batch: Any,
      state: _MtpState,
-@@ -5012,52 +5302,131 @@
+@@ -5012,52 +5365,132 @@
      is_greedy = _is_greedy(gen_batch)
      drafter = _drafter_for(gen_batch.model)
      state.live_depth = None
@@ -826,6 +796,7 @@
 +        q_logq = getattr(orig_accept_lps, "logq", None)
 +        if (
 +            2 <= orig_len <= 15
++            and (is_greedy or isinstance(orig_accept_lps, SparseDraftQ))
 +            and q_ids is not None
 +            and q_logq is not None
 +            and q_ids.ndim == 2
@@ -837,7 +808,7 @@
 +            if prev_off is not None:
 +                # Zero-sync GPU tree build (~5 us): eliminates pre-verify host stall!
 +                tree_tokens, tree_parents, tree_depths, tree_anc_mask, tree_chain_len = (
-+                    _get_build_tree_kernel()(
++                    _get_build_tree_kernel(stochastic=not is_greedy)(
 +                        inputs=[
 +                            state.next_main.reshape(1).astype(mx.int32),
 +                            orig_drafts.astype(mx.int32),
@@ -955,7 +926,7 @@
  
      # Token buffer per input position (mirrors PR 990 _step_backbone). Row j's
      # processor prefix is everything before that input position.
-@@ -5075,15 +5444,27 @@
+@@ -5075,15 +5508,27 @@
  
      # --- backbone verify forward + single host sync ---
      t0 = time.perf_counter()
@@ -991,13 +962,13 @@
      verified = k
      logits, hidden, gdn_states = verify_result[:3]
      captured = verify_result[3] if len(verify_result) > 3 else None
-@@ -5150,6 +5531,132 @@
+@@ -5150,6 +5595,132 @@
          state.stats.backbone_ms += (time.perf_counter() - t0) * 1000
          t0 = time.perf_counter()
          state.stats.zero_cycles += 1
 +    elif tree_plan is not None:
 +        if is_greedy:
-+            targets = _greedy_targets(rows).astype(mx.int32)  # (16,)
++            targets = _greedy_targets(combined_lp).astype(mx.int32)  # (16,)
 +            c_len = tree_chain_len[0]
 +            in_chain = mx.arange(15, dtype=mx.int32) < c_len
 +            matches = ((targets[:15] == tree_tokens[1:16]) & in_chain).astype(mx.int32)
@@ -1028,9 +999,9 @@
 +                    mx.ones((1,), dtype=mx.int32),
 +                ]
 +            )
-+            if can_predraft:
-+                pos16 = mx.arange(16, dtype=mx.int32)
-+                gather_idx = mx.where(any_hit & (pos16 == m_final[0]), hit_node, pos16)
++            if can_predraft and _tree_predraft_fits(drafter, state, orig_len + 1):
++                pos_n = mx.arange(orig_len + 1, dtype=mx.int32)
++                gather_idx = mx.where(any_hit & (pos_n == m_final[0]), hit_node, pos_n)
 +                predraft_captured = [mx.take(c, gather_idx, axis=1) for c in captured]
 +                predrafted = _predraft(
 +                    gen_batch,
@@ -1055,9 +1026,9 @@
 +                    tree_chain_len,
 +                )
 +            )
-+            if can_predraft:
-+                pos16 = mx.arange(16, dtype=mx.int32)
-+                gather_idx = mx.where(any_hit & (pos16 == m_final[0]), hit_node, pos16)
++            if can_predraft and _tree_predraft_fits(drafter, state, orig_len + 1):
++                pos_n = mx.arange(orig_len + 1, dtype=mx.int32)
++                gather_idx = mx.where(any_hit & (pos_n == m_final[0]), hit_node, pos_n)
 +                predraft_captured = [mx.take(c, gather_idx, axis=1) for c in captured]
 +                predrafted = _predraft(
 +                    gen_batch,
@@ -1124,7 +1095,7 @@
      elif is_greedy or follower:
          # A follower has no draft distribution; this sync only completes its
          # forward before rank zero's result replaces the outcome.
-@@ -5289,7 +5796,11 @@
+@@ -5289,7 +5860,11 @@
              if clamped < m:
                  m = clamped
                  emit_last_id = draft_ids[m]
@@ -1137,7 +1108,7 @@
  
      # Apply boundary alignment after the rollback clamp so its final accepted
      # count remains authoritative. If alignment itself requires more rollback,
-@@ -5302,7 +5813,11 @@
+@@ -5302,7 +5877,11 @@
              if clamped < m:
                  m = clamped
          emit_last_id = draft_ids[m]
@@ -1150,7 +1121,7 @@
  
      remaining = gen_batch.max_tokens[0] - gen_batch._num_tokens[0]
      limit = max(0, remaining - 1)
-@@ -5316,7 +5831,11 @@
+@@ -5316,7 +5895,11 @@
      if limit < m:
          m = limit
          emit_last_id = draft_ids[m]
@@ -1163,7 +1134,7 @@
  
      if sync is not None:
          m, emit_last_id, seed = sync.share_cycle_result(m, emit_last_id)
-@@ -5406,7 +5925,11 @@
+@@ -5406,7 +5989,11 @@
          elif drafter is not None:
              if predrafted:
                  drafter.discard_predraft()
@@ -1176,7 +1147,7 @@
              job = (gen_batch, state, rows_hidden, committed, prev_buf)
              if copied:
                  drafter.extend_context(state, rows_hidden)
-@@ -5479,7 +6002,16 @@
+@@ -5479,7 +6066,16 @@
          if draft_first:
              draft_next()
          t0 = time.perf_counter()

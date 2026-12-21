@@ -6,10 +6,11 @@
  from typing import Any, Optional
  
  import mlx.core as mx
-@@ -17,9 +19,180 @@
+@@ -16,10 +18,181 @@
+ from mlx_lm.models.rope_utils import initialize_rope
  
  from .config import TextConfig
- 
++
 +try:
 +    from omlx.patches.qwen35_packed_linear import (
 +        project as _packed_project,
@@ -165,7 +166,7 @@
 +        source=_CRMS_RES_SRC,
 +    )
 +
-+
+ 
 +@functools.cache
 +def _k_crms_prep():
 +    return mx.fast.metal_kernel(
@@ -175,13 +176,13 @@
 +        header=_CRMS_HEADER,
 +        source=_CRMS_PREP_SRC,
 +    )
-+
+ 
 +
 +@functools.cache
 +def _f32_bits(val: float) -> int:
 +    return int(struct.unpack("I", struct.pack("f", float(val)))[0])
 +
- 
++
  @mx.compile
 -def _centered_rms_norm(x: mx.array, weight: mx.array, eps: float) -> mx.array:
 +def _centered_rms_norm_ref(x: mx.array, weight: mx.array, eps: float) -> mx.array:
@@ -227,11 +228,6 @@
 -        attention_output,
 -        post_attention_weight,
 -        post_attention_eps,
--    )
--    mlp_input = _centered_rms_norm(
--        hidden_states,
--        pre_feedforward_weight,
--        pre_feedforward_eps,
 +    D = int(residual.shape[-1])
 +    if (
 +        mx.default_device() == mx.gpu
@@ -267,7 +263,11 @@
 +        )
 +    hidden_states = residual + _centered_rms_norm_ref(
 +        attention_output, post_attention_weight, post_attention_eps
-+    )
+     )
+-    mlp_input = _centered_rms_norm(
+-        hidden_states,
+-        pre_feedforward_weight,
+-        pre_feedforward_eps,
 +    mlp_input = _centered_rms_norm_ref(
 +        hidden_states, pre_feedforward_weight, pre_feedforward_eps
      )
@@ -418,18 +418,74 @@
      return mlp(x)
  
  
-@@ -68,6 +75,11 @@
+@@ -58,6 +65,21 @@
+     return model.hidden_norm(model.fc(hidden))
+ 
+ 
++def _is_plain_project_kv(project_kv) -> bool:
++    """True when ``_project_kv`` is absent or the stock DFlashAttention helper."""
++    if project_kv is None:
++        return True
++    func = getattr(project_kv, "__func__", None)
++    if func is None:
++        return False
++    try:
++        from mlx_vlm.speculative.drafters.qwen3_dflash.dflash import DFlashAttention
++
++        return func is DFlashAttention._project_kv
++    except Exception:
++        return False
++
++
+ def project_qkv(attn, x: mx.array, context: mx.array) -> tuple:
+     """Block queries plus keys and values for ``context`` and the block."""
+     context_kv = getattr(attn, "project_context_kv", None)
+@@ -67,14 +89,37 @@
+     fused = getattr(attn, "qkv_proj", None)
      if fused is None:
          project_kv = getattr(attn, "_project_kv", None)
-         if project_kv is None:
-+            blk = qwen35_packed_linear.project((attn.q_proj, attn.k_proj, attn.v_proj), x)
-+            if blk is not None:
-+                ctx_kv = qwen35_packed_linear.project((attn.k_proj, attn.v_proj), context)
-+                if ctx_kv is not None:
-+                    return (blk[0], ctx_kv[0], ctx_kv[1], blk[1], blk[2])
-             return (
-                 attn.q_proj(x),
-                 attn.k_proj(context),
+-        if project_kv is None:
+-            return (
+-                attn.q_proj(x),
+-                attn.k_proj(context),
+-                attn.v_proj(context),
+-                attn.k_proj(x),
+-                attn.v_proj(x),
+-            )
++        if _is_plain_project_kv(project_kv):
++            k_proj = getattr(attn, "k_proj", None)
++            v_proj = getattr(attn, "v_proj", None)
++            if k_proj is not None and v_proj is not None:
++                width = int(context.shape[1])
++                total_rows = int(context.shape[0]) * (width + int(x.shape[1]))
++                if total_rows <= qwen35_packed_linear._SKINNY_MAX_ROWS:
++                    kv = qwen35_packed_linear.project(
++                        (k_proj, v_proj), mx.concatenate([context, x], axis=1)
++                    )
++                    if kv is not None:
++                        return (
++                            attn.q_proj(x),
++                            kv[0][:, :width],
++                            kv[1][:, :width],
++                            kv[0][:, width:],
++                            kv[1][:, width:],
++                        )
++                blk = qwen35_packed_linear.project((attn.q_proj, k_proj, v_proj), x)
++                if blk is not None:
++                    ctx_kv = qwen35_packed_linear.project((k_proj, v_proj), context)
++                    if ctx_kv is not None:
++                        return (blk[0], ctx_kv[0], ctx_kv[1], blk[1], blk[2])
++            if project_kv is None:
++                return (
++                    attn.q_proj(x),
++                    attn.k_proj(context),
++                    attn.v_proj(context),
++                    attn.k_proj(x),
++                    attn.v_proj(x),
++                )
+         return (attn.q_proj(x), *project_kv(context), *project_kv(x))
+     # One read of the fused weight serves the context and the block rows.
+     width = int(context.shape[1])
 --- a/speculative/dflash/depth.py
 +++ b/speculative/dflash/depth.py
 @@ -439,8 +439,8 @@
@@ -459,7 +515,7 @@
  # metal: the top-k kernels compile once per logit width
  _LOGIT_WIDTH_STEP = 16384
 +# Cap cached script-combination Selection wrappers (ids vectors); packed
-+# segment weights themselves are cached per segment (bounded at <= 1x vocab).
++# segment weights are cached per segment (bounded by sum of TILE_N-rounded segments).
 +_MAX_SELECTIONS = 32
  
  _NEUTRAL = "common"
@@ -472,7 +528,7 @@
  
  
  class DraftVocabulary:
-@@ -301,18 +305,20 @@
+@@ -301,18 +305,30 @@
  
      def __init__(
          self,
@@ -481,11 +537,21 @@
          segments: list[_Segment],
          segment_of: np.ndarray,
          always: list[int],
-+        vocab: int,
++        *,
++        valid_vocab: int | None = None,
      ):
++        from ...patches.qwen35_packed_linear import PackedLinear
++
          self.head = head
 -        self.vocab = int(head.weight.shape[0])
-+        self.vocab = vocab
++        # Keep target output width (self.vocab, returned to dense verification),
++        # valid proposal ID bound (self._valid_vocab), and packed tile storage
++        # width (head.output_dims) distinct.
++        if isinstance(head, PackedLinear):
++            self.vocab = int(getattr(head, "_valid_output_dims", None) or head.output_dims)
++        else:
++            self.vocab = int(head.weight.shape[0])
++        self._valid_vocab = int(valid_vocab) if valid_vocab is not None else int(segment_of.size)
          self._segments = segments
          self._segment_of = segment_of
          self._always = tuple(always)
@@ -496,7 +562,7 @@
  
      @classmethod
      def build(
-@@ -322,9 +328,17 @@
+@@ -322,10 +338,18 @@
  
          Head rows from ``valid_vocab_size`` on are padding and are never scored.
          """
@@ -507,25 +573,30 @@
 +        if not is_packed and (not isinstance(head, nn.QuantizedLinear) or "bias" in head):
              return None
 -        vocab = min(int(head.weight.shape[0]), int(valid_vocab_size or 2**62))
+-        listed = _list_tokens(tokenizer, vocab)
 +        head_rows = (
 +            int(getattr(head, "_valid_output_dims", None) or head.output_dims)
 +            if is_packed
 +            else int(head.weight.shape[0])
 +        )
-+        vocab = min(head_rows, int(valid_vocab_size or 2**62))
-         listed = _list_tokens(tokenizer, vocab)
++        valid_vocab = min(head_rows, int(valid_vocab_size or 2**62))
++        listed = _list_tokens(tokenizer, valid_vocab)
          if listed is None:
              return None
-@@ -344,7 +358,7 @@
+         tokens, added = listed
+@@ -342,9 +366,9 @@
+             sum(1 for segment in segments if segment.ids is None),
+             sum(1 for segment in segments if segment.ids is not None),
              sum(segments[index].rows for index in always),
-             vocab,
+-            vocab,
++            valid_vocab,
          )
 -        return cls(head, segments, segment_of, always)
-+        return cls(head, segments, segment_of, always, vocab)
++        return cls(head, segments, segment_of, always, valid_vocab=valid_vocab)
  
      def select(self, histories: Sequence[Sequence[int]]) -> Selection | None:
          """Segments holding every row's recent tokens, or None for the whole head."""
-@@ -358,26 +372,77 @@
+@@ -358,18 +382,35 @@
          if found[0] == _UNCOVERED:
              return None
          key = tuple(sorted({*self._always, *found.tolist()}))
@@ -547,7 +618,7 @@
          segments = [self._segments[index] for index in key]
          rows = sum(segment.rows for segment in segments)
 -        if rows > _SELECTION_MAX_VOCAB_SHARE * self.vocab:
-+        if rows == 0 or rows > _SELECTION_MAX_VOCAB_SHARE * self.vocab:
++        if rows == 0 or rows > _SELECTION_MAX_VOCAB_SHARE * self._valid_vocab:
              return None
          pad = -rows % _LOGIT_WIDTH_STEP
          ids = [segment.token_ids for segment in segments]
@@ -565,16 +636,16 @@
          return Selection(
              operands=[part for index in key for part in self._segment_operands(index)],
              ids=mx.array(np.concatenate(ids)),
-             rows=rows,
-             pad=pad,
+@@ -378,6 +419,41 @@
              vocab=self.vocab,
-+        )
-+
+         )
+ 
 +    def _packed_segment(self, index: int):
 +        """Pack (or zero-copy slice) one segment of a ``PackedLinear`` head once.
 +
 +        Segments are pairwise disjoint, so caching per segment mirrors stock
-+        ``_segment_operands`` and bounds total weight memory at <= 1x vocab
++        ``_segment_operands`` and bounds total allocated weight rows at
++        ``sum(ceil(seg.rows / TILE_N) * TILE_N)`` (zero extra for aligned views)
 +        regardless of how many script combinations appear at runtime.
 +        """
 +        cached = self._packed_segments.get(index)
@@ -584,8 +655,8 @@
 +            TILE_N,
 +            PackedLinear,
 +            pack_rows_from_packed,
-         )
- 
++        )
++
 +        segment = self._segments[index]
 +        head = self.head
 +        if segment.ids is None and segment.start % TILE_N == 0:
@@ -607,7 +678,7 @@
      def _segment_operands(
          self, index: int
      ) -> list[tuple[mx.array, mx.array, mx.array]]:
-@@ -412,21 +477,28 @@
+@@ -412,21 +488,28 @@
  
          The rows are scaled by ``multiplier`` and then soft-capped at ``softcap``.
          """

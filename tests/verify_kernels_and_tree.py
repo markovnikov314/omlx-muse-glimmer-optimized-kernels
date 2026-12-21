@@ -8,6 +8,8 @@ Run with oMLX's Python interpreter after applying patches:
 
 from __future__ import annotations
 
+import gc
+import itertools
 import pathlib
 import re
 import struct
@@ -15,6 +17,7 @@ import sys
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
 import omlx.custom_kernels.nax_skinny_qmm as qmm
 import omlx.patches.qwen35_packed_linear as pl
@@ -29,6 +32,11 @@ from omlx.patches.mlx_lm_mtp.batch_generator import (
     _verify_stochastic_tree_gpu,
 )
 from omlx.speculative.dflash.kernels import build_spec_tree_kernel
+from omlx.speculative.dflash.vocabulary import (
+    _MAX_SELECTIONS,
+    DraftVocabulary,
+    _Segment,
+)
 
 
 def _f32_bits(val: float) -> int:
@@ -42,7 +50,7 @@ def _crms_ref(x: mx.array, w: mx.array, eps: float) -> mx.array:
 
 
 def test_centered_rmsnorm_war_race():
-    print("[1/7] Stress-testing fused CenteredRMSNorm Metal kernels (500x294 rows)...")
+    print("[1/8] Stress-testing fused CenteredRMSNorm Metal kernels (500x294 rows)...")
     omlx_dir = pathlib.Path(qmm.__file__).resolve().parents[1]
     lang_src = (
         omlx_dir
@@ -138,7 +146,7 @@ def test_centered_rmsnorm_war_race():
 
 
 def test_padded_packed_linear():
-    print("[2/7] Testing padded PackedLinear (4032 -> 4096) across M=1..300 + quantized_rows...")
+    print("[2/8] Testing padded PackedLinear (4032 -> 4096) across M=1..300 + quantized_rows...")
     lin = nn.QuantizedLinear(4096, 4032, bias=False, group_size=64, bits=4)
     lin.scales = lin.scales.astype(mx.bfloat16)
     lin.biases = lin.biases.astype(mx.bfloat16)
@@ -162,7 +170,7 @@ def test_padded_packed_linear():
 
 
 def test_skinny_swiglu_all_splits():
-    print("[3/7] Testing skinny_swiglu across S in {1, 2, 4, 8} and M in {9..48}...")
+    print("[3/8] Testing skinny_swiglu across S in {1, 2, 4, 8} and M in {9..48}...")
     lin_g = nn.QuantizedLinear(4096, 1024, bias=False, group_size=64, bits=4)
     lin_u = nn.QuantizedLinear(4096, 1024, bias=False, group_size=64, bits=4)
     for l in (lin_g, lin_u):
@@ -202,7 +210,7 @@ def test_skinny_swiglu_all_splits():
 
 
 def test_gpu_tree_builder():
-    print("[4/7] Testing omlx_build_spec_tree invariants across 70 cases (L=2..15)...")
+    print("[4/8] Testing omlx_build_spec_tree invariants across 70 cases (L=2..15)...")
     k_tree = build_spec_tree_kernel()
     for L in range(2, 16):
         for mode in ["normal", "dups", "all_neginf", "neg_ids", "high_conf"]:
@@ -250,7 +258,7 @@ def test_gpu_tree_builder():
 
 
 def test_rotating_kv_boundaries():
-    print("[5/7] Testing RotatingKVCache 2048-boundary tree verify & compaction (72 cases)...")
+    print("[5/8] Testing RotatingKVCache 2048-boundary tree verify & compaction (72 cases)...")
     cr._wrap_rotating(RotatingKVCache, ("keys", "values", "offset", "_idx"), grow_in_place=True)
     for prev_off in [16, 2030, 2031, 2032, 2033, 2040, 2046, 2047, 2048, 2049, 2060, 2100]:
         for m, is_sib in [(0, False), (1, True), (6, True), (8, False), (14, True), (15, False)]:
@@ -315,7 +323,7 @@ def test_rotating_kv_boundaries():
 
 
 def test_affine_kv_compaction_and_native_tree_attn():
-    print("[6/7] Testing Affine8 & Affine4 native bool tree attention + 5-cycle compaction...")
+    print("[6/8] Testing Affine8 & Affine4 native bool tree attention + 5-cycle compaction...")
     for name, cls in [("Affine8", Affine8KVCache), ("Affine4", Affine4KVCache)]:
         c = cls()
         kp = mx.random.normal((1, 2, 512, 128)).astype(mx.bfloat16)
@@ -362,7 +370,7 @@ def test_affine_kv_compaction_and_native_tree_attn():
 
 
 def test_stochastic_tree_verify():
-    print("[7/7] Testing stochastic GPU tree verify (top_p, top_k, min_p, dense fallback)...")
+    print("[7/8] Testing stochastic GPU tree verify (top_p, top_k, min_p, dense fallback)...")
     k_tree = build_spec_tree_kernel()
     V = 2048
     for sampler in [
@@ -396,6 +404,130 @@ def test_stochastic_tree_verify():
     print("  PASS: all 20 stochastic sampler x length combinations valid")
 
 
+def test_draft_vocabulary_bounded_memory_and_gather_pack():
+    print("[8/8] Testing DraftVocabulary per-segment cache cap & 1-pass gather_pack...")
+    rng = np.random.default_rng(123)
+    K = 512
+    V = 8192 + 64  # non-TILE_N-multiple vocab
+    w_raw = mx.array(rng.integers(0, 2**32, size=(V, K // 8), dtype=np.uint32))
+    sc_raw = mx.array((rng.standard_normal((V, K // 64)) * 0.05).astype(np.float32)).astype(mx.bfloat16)
+    bi_raw = mx.array((rng.standard_normal((V, K // 64)) * 0.05).astype(np.float32)).astype(mx.bfloat16)
+    mx.eval(w_raw, sc_raw, bi_raw)
+    head = pl.pack_arrays_padded(w_raw, sc_raw, bi_raw)
+    del w_raw, sc_raw, bi_raw
+    gc.collect()
+    mx.clear_cache()
+
+    # 1. Verify pack_rows_from_packed is bit-exact against quantized_rows + pack_arrays_padded
+    for count in (1, 65, 127, 128, 129, 333):
+        ids = rng.integers(0, V, size=(count,), dtype=np.int32)
+        rw, rsc, rbi = head.quantized_rows(mx.array(ids, dtype=mx.int32))
+        ref = pl.pack_arrays_padded(rw, rsc, rbi)
+        got = pl.pack_rows_from_packed(head, ids)
+        assert mx.array_equal(ref.packed_weight, got.packed_weight).item()
+        assert mx.array_equal(ref.packed_scales, got.packed_scales).item()
+        assert mx.array_equal(ref.packed_biases, got.packed_biases).item()
+        assert got._valid_output_dims == (count if count % pl.TILE_N else None)
+
+    # 2. Synthetic multi-script vocab: 1 aligned range [0:1024] (zero-copy!),
+    # 1 large scattered always group (3000 rows), 12 optional scripts (100 rows each),
+    # and 1 non-aligned tail range.
+    segs = [
+        _Segment("aligned[0:1024]", 0, 1024),
+        _Segment("latin_scattered", ids=np.arange(1024, 4024, dtype=np.int32)),
+    ]
+    seg_of = np.full((V,), -1, dtype=np.int32)
+    seg_of[0:1024] = 0
+    seg_of[1024:4024] = 1
+    opt_ids = []
+    for s_i in range(12):
+        lo = 4096 + s_i * 100
+        hi = lo + 100
+        idx = len(segs)
+        segs.append(_Segment(f"script_{s_i}", ids=np.arange(lo, hi, dtype=np.int32)))
+        seg_of[lo:hi] = idx
+        opt_ids.append(lo)
+    tail_idx = len(segs)
+    segs.append(_Segment("tail[8000:8256]", 8000, V))
+    seg_of[8000:V] = tail_idx
+
+    dv = DraftVocabulary(head, segs, seg_of, [0, 1, tail_idx], V)
+    base_active = mx.get_active_memory()
+    mx.reset_peak_memory()
+
+    # Feed 60 distinct combinations of optional scripts (> _MAX_SELECTIONS = 32)
+    combos = [()]
+    for r in (1, 2, 3):
+        for c in itertools.combinations(opt_ids[:10], r):
+            combos.append(c)
+            if len(combos) >= 60:
+                break
+        if len(combos) >= 60:
+            break
+
+    first_always_scattered = None
+    for comb in combos:
+        sel = dv.select([[5, 1100, *comb]])
+        assert sel is not None and sel.packed_parts is not None
+        # Aligned [0:1024] must be zero-copy view of head._store
+        assert sel.packed_parts[0]._store is head._store
+        # Scattered always segment must be the EXACT same object reused across all 60 mixes
+        if first_always_scattered is None:
+            first_always_scattered = sel.packed_parts[1]
+        else:
+            assert sel.packed_parts[1] is first_always_scattered
+
+    gc.collect()
+    mx.clear_cache()
+    act_delta = mx.get_active_memory() - base_active
+    full_vocab_bytes = head.packed_weight.nbytes + head.packed_scales.nbytes + head.packed_biases.nbytes
+    # Sum unique non-head packed segment stores (zero-copy views share head._store -> 0 extra)
+    seen_stores = {id(head._store)}
+    seg_weight_bytes = 0
+    for part in dv._packed_segments.values():
+        if id(part._store) not in seen_stores:
+            seen_stores.add(id(part._store))
+            seg_weight_bytes += part._store.w.nbytes + part._store.sc.nbytes + part._store.bi.nbytes
+    max_ids_bytes = _MAX_SELECTIONS * 16384 * 4
+    assert seg_weight_bytes < full_vocab_bytes, f"Weight memory exceeded 1x vocab: {seg_weight_bytes} >= {full_vocab_bytes}"
+    assert act_delta <= full_vocab_bytes + max_ids_bytes, f"Total active memory exceeded cap: {act_delta}"
+    assert len(dv._selections) <= _MAX_SELECTIONS, f"LRU cap exceeded: {len(dv._selections)}"
+
+    # Verify multi-script logits match full head (within 1 BF16 ULP across S splits)
+    sel_check = dv.select([[5, 1100, opt_ids[0], opt_ids[3], opt_ids[7]]])
+    x = mx.random.normal((1, 15, K)).astype(mx.bfloat16)
+    got_logits = dv.logits(x, sel_check, multiplier=1.25)
+    ref_logits = mx.take(head(x) * 1.25, sel_check.ids[: sel_check.rows], axis=-1)
+    mx.eval(got_logits, ref_logits)
+    diff = mx.abs(got_logits[..., : sel_check.rows].astype(mx.float32) - ref_logits.astype(mx.float32))
+    max_diff = mx.max(diff).item()
+    max_rel = mx.max(diff / mx.maximum(mx.abs(ref_logits.astype(mx.float32)), 1.0)).item()
+    assert max_rel <= 0.01, f"Multi-script logits diff too large: abs={max_diff}, rel={max_rel}"
+    assert mx.all(got_logits[..., sel_check.rows :] == -float("inf")).item()
+
+    # Also verify CPU fallback path reuses segments across mixes without duplication
+    prev_dev = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        dv_cpu = DraftVocabulary(head, segs, seg_of, [0, 1, tail_idx], V)
+        first_cpu = None
+        for comb in combos[:15]:
+            sel_c = dv_cpu.select([[5, 1100, *comb]])
+            assert sel_c is not None and sel_c.packed_parts is not None
+            if first_cpu is None:
+                first_cpu = sel_c.packed_parts[1]
+            else:
+                assert sel_c.packed_parts[1] is first_cpu
+    finally:
+        mx.set_default_device(prev_dev)
+
+    print(
+        f"  PASS: 60 GPU mixes + 15 CPU mixes bounded at {seg_weight_bytes / 1e6:.2f} MB weights "
+        f"(< 1x vocab {full_vocab_bytes / 1e6:.2f} MB), zero-copy aligned range OK, "
+        f"LRU={len(dv._selections)}/{_MAX_SELECTIONS}, logits max_diff={max_diff:.6f}"
+    )
+
+
 if __name__ == "__main__":
     test_centered_rmsnorm_war_race()
     test_padded_packed_linear()
@@ -404,4 +536,5 @@ if __name__ == "__main__":
     test_rotating_kv_boundaries()
     test_affine_kv_compaction_and_native_tree_attn()
     test_stochastic_tree_verify()
-    print("\nALL 7 VERIFICATION SUITES PASSED!")
+    test_draft_vocabulary_bounded_memory_and_gather_pack()
+    print("\nALL 8 VERIFICATION SUITES PASSED!")

@@ -1,9 +1,11 @@
 --- a/custom_kernels/nax_skinny_qmm.py
 +++ b/custom_kernels/nax_skinny_qmm.py
-@@ -232,6 +232,243 @@
+@@ -230,8 +230,245 @@
+         header=NAX_TILE_HEADER,
+         source=_SOURCE,
      )
- 
- 
++
++
 +_SWIGLU_SOURCE = """
 +    using namespace omlx_nax;
 +    using Frag = BaseNAXFrag;
@@ -42,7 +44,7 @@
 +            bu_row[f][i] = bi + tile_u * GROUPS * TILE_N + col * 4;
 +        }
 +    }
-+
+ 
 +    const device T* xrow[RF][2];
 +    OMLX_NAX_UNROLL
 +    for (int t = 0; t < RF; ++t) {
@@ -51,7 +53,7 @@
 +            xrow[t][i] = x + ulong(min(16 * t + fm + 8 * i, M - 1)) * K + 16 * q4;
 +        }
 +    }
-+
+ 
 +    Frag::dtype_frag_t<float> acc_g[RF][2];
 +    Frag::dtype_frag_t<float> acc_u[RF][2];
 +    OMLX_NAX_UNROLL
@@ -269,7 +271,63 @@
  
 --- a/patches/qwen35_packed_linear.py
 +++ b/patches/qwen35_packed_linear.py
-@@ -505,10 +505,17 @@
+@@ -326,6 +326,42 @@
+             text = f.read().replace("#pragma once", "")
+         parts.append(re.sub(r'#include\s+"mlx/[^"]+"', "", text))
+     return "\n".join(parts)
++
++
++_GATHER_PACK_SOURCE = """
++    const uint r = thread_position_in_grid.x;
++    const uint q = thread_position_in_grid.y;
++    constexpr uint QUADS = GROUPS / 4;
++    const uint valid_n = uint(ids_shape[0]);
++    const uint src_n = uint(in_sc_shape[0] / GROUPS);
++    const ulong dst_tile = ulong(r / TILE_N);
++    const ulong dst_col = ulong(r % TILE_N);
++    const ulong dst_a = ((dst_tile * QUADS + q) * TILE_N + dst_col) * 4;
++    if (r < valid_n) {
++        const uint src = min(ids[r], src_n - 1u);
++        const ulong src_tile = ulong(src / TILE_N);
++        const ulong src_col = ulong(src % TILE_N);
++        const ulong src_a = ((src_tile * QUADS + q) * TILE_N + src_col) * 4;
++        for (int k = 0; k < 4; ++k) {
++            out_sc[dst_a + k] = in_sc[src_a + k];
++            out_bi[dst_a + k] = in_bi[src_a + k];
++            const uint g = q * 4 + uint(k);
++            const ulong dst_w = ((dst_tile * GROUPS + g) * TILE_N + dst_col) * 2;
++            const ulong src_w = ((src_tile * GROUPS + g) * TILE_N + src_col) * 2;
++            ((device uint4*)out_w)[dst_w]     = ((const device uint4*)in_w)[src_w];
++            ((device uint4*)out_w)[dst_w + 1] = ((const device uint4*)in_w)[src_w + 1];
++        }
++    } else {
++        for (int k = 0; k < 4; ++k) {
++            out_sc[dst_a + k] = bfloat(0.0f);
++            out_bi[dst_a + k] = bfloat(0.0f);
++            const uint g = q * 4 + uint(k);
++            const ulong dst_w = ((dst_tile * GROUPS + g) * TILE_N + dst_col) * 2;
++            ((device uint4*)out_w)[dst_w]     = uint4(0u);
++            ((device uint4*)out_w)[dst_w + 1] = uint4(0u);
++        }
++    }
++"""
+ 
+ 
+ def _kernels():
+@@ -356,6 +392,12 @@
+             header=_steel_header(),
+             source=_GEMM_SOURCE,
+         )
++        _KERNELS["gather_pack"] = mx.fast.metal_kernel(
++            name="omlx_qwen35_gather_pack",
++            input_names=["in_w", "in_sc", "in_bi", "ids"],
++            output_names=["out_w", "out_sc", "out_bi"],
++            source=_GATHER_PACK_SOURCE,
++        )
+     return _KERNELS
+ 
+ 
+@@ -505,10 +547,17 @@
      ``_tile0`` is the first tile of this projection inside the store.
      """
  
@@ -288,7 +346,7 @@
          self.bits = 4
          self.group_size = 64
          self._store = store
-@@ -536,7 +543,12 @@
+@@ -536,7 +585,12 @@
              self.input_dims,
              self.output_dims,
          )
@@ -302,12 +360,10 @@
  
      def quantized_rows(self, ids: mx.array):
          """``QuantizedLinear`` weight, scales and biases of output rows ``ids``."""
-@@ -562,6 +574,41 @@
-             scales.reshape(n, groups),
-             biases.reshape(n, groups),
+@@ -564,6 +618,41 @@
          )
-+
-+
+ 
+ 
 +def project_swiglu(gate: Any, up: Any, x: mx.array):
 +    """Fused ``silu(gate(x)) * up(x)`` via NAX when M in [MIN_ROWS, MAX_ROWS], else None."""
 +    if not (isinstance(gate, PackedLinear) and isinstance(up, PackedLinear)):
@@ -341,10 +397,12 @@
 +        bi = store.bi[first * affine : (first + tiles) * affine]
 +    y = nax_skinny_qmm.skinny_swiglu(x2, w, sc, bi, store.K, n_half, tile_n=TILE_N)
 +    return y.reshape(*x.shape[:-1], n_half).astype(x.dtype)
- 
- 
++
++
  def project(linears, x: mx.array):
-@@ -599,6 +646,59 @@
+     """Outputs of adjacent packed projections sharing one store, or None.
+ 
+@@ -599,6 +688,116 @@
      return tuple(outputs)
  
  
@@ -369,42 +427,99 @@
 +    """Pack raw 4-bit gs=64 weight/scales/biases, padding output rows to TILE_N."""
 +    valid_n = int(weight.shape[0])
 +    pad = (-valid_n) % TILE_N
-+    if pad:
-+        weight = mx.concatenate(
-+            [weight, mx.zeros((pad, weight.shape[1]), dtype=weight.dtype)], axis=0
-+        )
-+        scales = mx.concatenate(
-+            [scales, mx.zeros((pad, scales.shape[1]), dtype=scales.dtype)], axis=0
-+        )
-+        biases = mx.concatenate(
-+            [biases, mx.zeros((pad, biases.shape[1]), dtype=biases.dtype)], axis=0
-+        )
 +    K = int(weight.shape[1]) * 8
 +    n = valid_n + pad
 +    groups = K // 64
 +    tiles = n // TILE_N
-+    codes = weight.view(mx.uint8).reshape(tiles, TILE_N, groups, 32)
 +
-+    def affine(a):
-+        a = a.reshape(tiles, TILE_N, groups // 4, 4).transpose(0, 2, 1, 3)
-+        return mx.contiguous(a).reshape(-1)
++    def _pad(a: mx.array) -> mx.array:
++        if not pad:
++            return a
++        return mx.concatenate(
++            [a, mx.zeros((pad, a.shape[1]), dtype=a.dtype)], axis=0
++        )
++
++    def _pack_affine(a: mx.array) -> mx.array:
++        a = _pad(a).reshape(tiles, TILE_N, groups // 4, 4).transpose(0, 2, 1, 3)
++        out = mx.contiguous(a).reshape(-1)
++        mx.eval(out)
++        return out
 +
 +    store = _PackedStore()
 +    store.K = K
 +    store.N = n
++    w_pad = _pad(weight)
++    codes = w_pad.view(mx.uint8).reshape(tiles, TILE_N, groups, 32)
 +    store.w = mx.contiguous(codes.transpose(0, 2, 1, 3)).reshape(-1)
-+    store.sc = affine(scales)
-+    store.bi = affine(biases)
-+    mx.eval(store.w, store.sc, store.bi)
++    mx.eval(store.w)
++    del w_pad, codes
++    store.sc = _pack_affine(scales)
++    store.bi = _pack_affine(biases)
 +    pl = PackedLinear(store, 0, n, valid_output_dims=valid_n if pad else None)
 +    mx.eval(pl.packed_weight, pl.packed_scales, pl.packed_biases)
 +    return pl
 +
 +
++def pack_rows_from_packed(head: PackedLinear, raw_ids) -> PackedLinear:
++    """Pack selected output rows of a ``PackedLinear`` in a single pass.
++
++    On Metal GPU, gathers directly from the source tile layout into the
++    destination tile layout without intermediate weight buffers (avoiding the
++    ~3x transient peak spike of ``quantized_rows`` + ``pack_arrays_padded``).
++    Falls back to pure-MLX gather + pack when Metal GPU is unavailable (e.g. CPU).
++    """
++    ids_u32 = (
++        raw_ids.astype(mx.uint32).reshape(-1)
++        if isinstance(raw_ids, mx.array)
++        else mx.array(raw_ids, dtype=mx.uint32).reshape(-1)
++    )
++    valid_n = int(ids_u32.shape[0])
++    if valid_n <= 0:
++        raise ValueError("pack_rows_from_packed requires at least one row id")
++    if mx.default_device() == mx.gpu and mx.metal.is_available():
++        padded_n = -(-valid_n // TILE_N) * TILE_N
++        out_tiles = padded_n // TILE_N
++        K = head.input_dims
++        groups = K // 64
++        out_w, out_sc, out_bi = _kernels()["gather_pack"](
++            inputs=[
++                mx.contiguous(head.packed_weight),
++                mx.contiguous(head.packed_scales),
++                mx.contiguous(head.packed_biases),
++                mx.contiguous(ids_u32),
++            ],
++            template=[
++                ("GROUPS", groups),
++                ("TILE_N", TILE_N),
++            ],
++            grid=(padded_n, groups // 4, 1),
++            threadgroup=(TILE_N, 1, 1),
++            output_shapes=[
++                (out_tiles * groups * TILE_N * 32,),
++                (out_tiles * groups * TILE_N,),
++                (out_tiles * groups * TILE_N,),
++            ],
++            output_dtypes=[mx.uint8, mx.bfloat16, mx.bfloat16],
++        )
++        mx.eval(out_w, out_sc, out_bi)
++        store = _PackedStore()
++        store.K = K
++        store.N = padded_n
++        store.w, store.sc, store.bi = out_w, out_sc, out_bi
++        return PackedLinear(
++            store,
++            0,
++            padded_n,
++            valid_output_dims=valid_n if padded_n != valid_n else None,
++        )
++    w, sc, bi = head.quantized_rows(ids_u32.astype(mx.int32))
++    return pack_arrays_padded(w, sc, bi)
++
++
  def eligible(linear: Any) -> bool:
      return (
          type(linear) is nn.QuantizedLinear
-@@ -649,7 +749,7 @@
+@@ -649,7 +848,7 @@
  _LAYER_GROUPS = (
      ("linear_attn", ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")),
      ("linear_attn", ("out_proj",)),
@@ -413,7 +528,7 @@
      ("self_attn", ("o_proj",)),
      ("mlp", ("gate_proj", "up_proj")),
      ("mlp", ("down_proj",)),
-@@ -723,6 +823,10 @@
+@@ -723,6 +922,10 @@
          language.lm_head = _pack([head])[0]
          count += 1
          _sync_and_clear_cache()
@@ -424,13 +539,13 @@
      if count:
          start = time.perf_counter()
          warmup(model)
-@@ -760,13 +864,37 @@
+@@ -760,13 +963,37 @@
          for rows in _WARM_ROWS:
              x = mx.zeros((rows, K), dtype=mx.bfloat16)
              mx.eval(packed_matmul(x, *arrays, K, N))
 +    # Also warm fused SwiGLU NAX kernel for 2-projection gate+up stores
 +    from ..custom_kernels import nax_skinny_qmm
-+
+ 
 +    swiglu_shapes: dict = {}
 +    for _, module in model.named_modules():
 +        g = getattr(module, "gate_proj", None)
@@ -453,7 +568,7 @@
 +            x = mx.zeros((rows, K), dtype=mx.bfloat16)
 +            mx.eval(nax_skinny_qmm.skinny_swiglu(x, *arrays, K, n_half, tile_n=TILE_N))
  
- 
++
  def enabled(model: Any) -> bool:
      """Dense Qwen3.5-family text model on a GPU with the NAX tensor unit."""
      language = getattr(model, "language_model", model)
@@ -485,7 +600,7 @@
 +except Exception:
 +    _packed_project = None
 +    _packed_swiglu = None
-+
+ 
 +_TREE_VERIFY_CTX: ContextVar[Optional[tuple]] = ContextVar(
 +    "muse_glimmer_tree_verify", default=None
 +)
@@ -674,7 +789,7 @@
 +def _f32_bits(val: float) -> int:
 +    return int(struct.unpack("I", struct.pack("f", float(val)))[0])
 +
- 
++
  @mx.compile
 -def _centered_rms_norm(x: mx.array, weight: mx.array, eps: float) -> mx.array:
 +def _centered_rms_norm_ref(x: mx.array, weight: mx.array, eps: float) -> mx.array:
@@ -851,7 +966,7 @@
  
          queries = self.qk_norm(queries)
          queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
-@@ -157,10 +455,19 @@
+@@ -157,11 +455,20 @@
          keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
          values = values.transpose(0, 2, 1, 3)
  
@@ -867,12 +982,13 @@
 +            else:
 +                queries = self.rope(queries, offset=offset)
 +                keys = self.rope(keys, offset=offset)
-+
+ 
 +        if tree_ctx is not None and tree_ctx[2] is not None:
 +            tree_ctx[2].append((keys, values))
- 
++
          if cache is not None:
              keys, values = cache.update_and_fetch(keys, values)
+ 
 @@ -174,7 +481,7 @@
              mask=mask,
          )
@@ -1034,15 +1150,34 @@
      READ_ROOM_SAMPLES = 4
 --- a/speculative/dflash/vocabulary.py
 +++ b/speculative/dflash/vocabulary.py
-@@ -294,6 +294,7 @@
+@@ -31,7 +31,7 @@
+ 
+ import logging
+ import unicodedata
+-from collections import Counter
++from collections import Counter, OrderedDict
+ from collections.abc import Sequence
+ from dataclasses import dataclass
+ 
+@@ -52,6 +52,9 @@
+ _KERNEL_TILE_ROWS = 64
+ # metal: the top-k kernels compile once per logit width
+ _LOGIT_WIDTH_STEP = 16384
++# Cap cached script-combination Selection wrappers (ids vectors); packed
++# segment weights themselves are cached per segment (bounded at <= 1x vocab).
++_MAX_SELECTIONS = 32
+ 
+ _NEUTRAL = "common"
+ _UNCOVERED = -1
+@@ -294,6 +297,7 @@
      pad: int
      vocab: int
      first_use: bool = True
-+    packed_head: object | None = None
++    packed_parts: tuple[object, ...] | None = None
  
  
  class DraftVocabulary:
-@@ -301,13 +302,16 @@
+@@ -301,18 +305,20 @@
  
      def __init__(
          self,
@@ -1052,29 +1187,33 @@
          segment_of: np.ndarray,
          always: list[int],
 +        vocab: int,
-+        first_added: int,
      ):
          self.head = head
 -        self.vocab = int(head.weight.shape[0])
 +        self.vocab = vocab
-+        self._first_added = first_added
          self._segments = segments
          self._segment_of = segment_of
          self._always = tuple(always)
-@@ -322,9 +326,17 @@
+         self._operands: dict[int, list[tuple[mx.array, mx.array, mx.array]]] = {}
+-        self._selections: dict[tuple[int, ...], Selection | None] = {}
++        self._packed_segments: dict[int, object] = {}
++        self._selections: OrderedDict[tuple[int, ...], Selection | None] = OrderedDict()
+ 
+     @classmethod
+     def build(
+@@ -322,9 +328,17 @@
  
          Head rows from ``valid_vocab_size`` on are padding and are never scored.
          """
 -        if not isinstance(head, nn.QuantizedLinear) or "bias" in head:
--            return None
--        vocab = min(int(head.weight.shape[0]), int(valid_vocab_size or 2**62))
 +        from ...patches.qwen35_packed_linear import PackedLinear
 +
 +        is_packed = isinstance(head, PackedLinear)
 +        if not is_packed and (not isinstance(head, nn.QuantizedLinear) or "bias" in head):
-+            return None
+             return None
+-        vocab = min(int(head.weight.shape[0]), int(valid_vocab_size or 2**62))
 +        head_rows = (
-+            int(head._valid_output_dims or head.output_dims)
++            int(getattr(head, "_valid_output_dims", None) or head.output_dims)
 +            if is_packed
 +            else int(head.weight.shape[0])
 +        )
@@ -1082,69 +1221,98 @@
          listed = _list_tokens(tokenizer, vocab)
          if listed is None:
              return None
-@@ -344,7 +356,7 @@
+@@ -344,7 +358,7 @@
              sum(segments[index].rows for index in always),
              vocab,
          )
 -        return cls(head, segments, segment_of, always)
-+        return cls(head, segments, segment_of, always, vocab, first_added)
++        return cls(head, segments, segment_of, always, vocab)
  
      def select(self, histories: Sequence[Sequence[int]]) -> Selection | None:
          """Segments holding every row's recent tokens, or None for the whole head."""
-@@ -363,16 +375,46 @@
-         return self._selections[key]
+@@ -358,26 +372,77 @@
+         if found[0] == _UNCOVERED:
+             return None
+         key = tuple(sorted({*self._always, *found.tolist()}))
+-        if key not in self._selections:
+-            self._selections[key] = self._make(key)
+-        return self._selections[key]
++        if key in self._selections:
++            self._selections.move_to_end(key)
++            return self._selections[key]
++        selection = self._make(key)
++        self._selections[key] = selection
++        if len(self._selections) > _MAX_SELECTIONS:
++            self._selections.popitem(last=False)
++        return selection
  
      def _make(self, key: tuple[int, ...]) -> Selection | None:
-+        import os
-+        from ...patches.qwen35_packed_linear import PackedLinear, pack_arrays_padded
++        from ...patches.qwen35_packed_linear import PackedLinear
 +
          segments = [self._segments[index] for index in key]
--        rows = sum(segment.rows for segment in segments)
+         rows = sum(segment.rows for segment in segments)
 -        if rows > _SELECTION_MAX_VOCAB_SHARE * self.vocab:
-+        raw_ids = np.concatenate([segment.token_ids for segment in segments])
-+        cap_env = os.environ.get("OMLX_DRAFT_VOCAB_CAP")
-+        if cap_env:
-+            cap = int(cap_env)
-+            keep = (raw_ids < cap) | (raw_ids >= self._first_added)
-+            raw_ids = raw_ids[keep]
-+        rows = int(raw_ids.size)
 +        if rows == 0 or rows > _SELECTION_MAX_VOCAB_SHARE * self.vocab:
              return None
          pad = -rows % _LOGIT_WIDTH_STEP
--        ids = [segment.token_ids for segment in segments]
--        ids.append(np.zeros((pad,), dtype=np.int32))
-+        padded_ids = np.concatenate([raw_ids, np.zeros((pad,), dtype=np.int32)])
+         ids = [segment.token_ids for segment in segments]
+         ids.append(np.zeros((pad,), dtype=np.int32))
 +        if isinstance(self.head, PackedLinear):
-+            w, sc, bi = self.head.quantized_rows(mx.array(raw_ids, dtype=mx.int32))
-+            packed_head = pack_arrays_padded(w, sc, bi)
++            packed_parts = tuple(self._packed_segment(index) for index in key)
 +            return Selection(
 +                operands=[],
-+                ids=mx.array(padded_ids),
++                ids=mx.array(np.concatenate(ids)),
 +                rows=rows,
 +                pad=pad,
 +                vocab=self.vocab,
-+                packed_head=packed_head,
++                packed_parts=packed_parts,
 +            )
-+        if cap_env:
-+            r_arr = mx.array(raw_ids, dtype=mx.int32)
-+            ops = [
-+                (
-+                    mx.take(self.head.weight, r_arr, axis=0),
-+                    mx.take(self.head.scales, r_arr, axis=0),
-+                    mx.take(self.head.biases, r_arr, axis=0),
-+                )
-+            ]
-+        else:
-+            ops = [part for index in key for part in self._segment_operands(index)]
          return Selection(
--            operands=[part for index in key for part in self._segment_operands(index)],
--            ids=mx.array(np.concatenate(ids)),
-+            operands=ops,
-+            ids=mx.array(padded_ids),
+             operands=[part for index in key for part in self._segment_operands(index)],
+             ids=mx.array(np.concatenate(ids)),
              rows=rows,
              pad=pad,
              vocab=self.vocab,
-@@ -412,21 +454,24 @@
++        )
++
++    def _packed_segment(self, index: int):
++        """Pack (or zero-copy slice) one segment of a ``PackedLinear`` head once.
++
++        Segments are pairwise disjoint, so caching per segment mirrors stock
++        ``_segment_operands`` and bounds total weight memory at <= 1x vocab
++        regardless of how many script combinations appear at runtime.
++        """
++        cached = self._packed_segments.get(index)
++        if cached is not None:
++            return cached
++        from ...patches.qwen35_packed_linear import (
++            TILE_N,
++            PackedLinear,
++            pack_rows_from_packed,
+         )
+ 
++        segment = self._segments[index]
++        head = self.head
++        if segment.ids is None and segment.start % TILE_N == 0:
++            padded_rows = -(-segment.rows // TILE_N) * TILE_N
++            if segment.start + padded_rows <= head.output_dims:
++                valid = segment.rows if padded_rows != segment.rows else None
++                part = PackedLinear(
++                    head._store,
++                    head._tile0 + segment.start // TILE_N,
++                    padded_rows,
++                    valid_output_dims=valid,
++                )
++                self._packed_segments[index] = part
++                return part
++        part = pack_rows_from_packed(head, segment.token_ids)
++        self._packed_segments[index] = part
++        return part
++
+     def _segment_operands(
+         self, index: int
+     ) -> list[tuple[mx.array, mx.array, mx.array]]:
+@@ -412,21 +477,28 @@
  
          The rows are scaled by ``multiplier`` and then soft-capped at ``softcap``.
          """
@@ -1163,8 +1331,12 @@
 -            for weight, scales, biases in selection.operands
 -        ]
 -        logits = mx.concatenate(parts, axis=-1) * multiplier
-+        if selection.packed_head is not None:
-+            logits = selection.packed_head(hidden) * multiplier
++        if selection.packed_parts is not None:
++            if len(selection.packed_parts) == 1:
++                logits = selection.packed_parts[0](hidden) * multiplier
++            else:
++                parts = [part(hidden) for part in selection.packed_parts]
++                logits = mx.concatenate(parts, axis=-1) * multiplier
 +        else:
 +            head = self.head
 +            parts = [
@@ -1197,7 +1369,7 @@
              } else {
                  float lp = s - m - log(simd_sum(live ? exp(s - m) : 0.0f));
                  if (!live)
-@@ -190,6 +192,178 @@
+@@ -190,8 +192,180 @@
              source=_SELECT_SOURCE,
          )
      return _SELECT_KERNEL
@@ -1317,7 +1489,7 @@
 +            break;
 +        }
 +    }
-+
+ 
 +    tree_chain_len[0] = C;
 +    tree_tokens[0] = anchor[0];
 +    tree_parents[0] = -1;
@@ -1355,7 +1527,7 @@
 +    }
 +"""
 +_BUILD_TREE_KERNEL = None
-+
+ 
 +
 +def build_spec_tree_kernel():
 +    global _BUILD_TREE_KERNEL
@@ -1373,9 +1545,11 @@
 +            source=_BUILD_TREE_SOURCE,
 +        )
 +    return _BUILD_TREE_KERNEL
- 
- 
++
++
  _ATTENTION_STRIPES = 16
+ 
+ # Invariant: one threadgroup holds one (head, row).
 --- a/speculative/dflash/selection.py
 +++ b/speculative/dflash/selection.py
 @@ -197,7 +197,7 @@
@@ -1392,10 +1566,9 @@
  
  class GreedyDraft(list):
 -    """The empty q of a greedy block, with the block's confidence per position."""
--
--    def __init__(self, conf: mx.array):
 +    """The empty q of a greedy block, with the block's confidence and top-k candidates."""
-+
+ 
+-    def __init__(self, conf: mx.array):
 +    def __init__(
 +        self,
 +        conf: mx.array,
@@ -1432,10 +1605,12 @@
  import time
  import weakref
  from collections import deque
-@@ -4973,6 +4975,294 @@
+@@ -4971,8 +4973,296 @@
+     if follower:
+         state.next_main = mx.array(main_ids, dtype=mx.uint32)
          state.drafts = mx.array(shared_drafts, dtype=mx.uint32)
- 
- 
++
++
 +_TREE_VERIFY_ENABLED = os.environ.get("OMLX_TREE_VERIFY", "1") != "0"
 +_TREE_MIN_CHAIN = int(os.environ.get("OMLX_TREE_MIN_CHAIN", "8"))
 +_TREE_STATS = {
@@ -1564,8 +1739,8 @@
 +            c._mtp_undo = None
 +    if kv_sink is not None:
 +        kv_sink.clear()
-+
-+
+ 
+ 
 +def _pad_drafts_and_q_to_15(orig_drafts, orig_q):
 +    length = int(orig_drafts.shape[0])
 +    d = orig_drafts.astype(mx.int32)
@@ -1828,7 +2003,20 @@
 -                or limit < 1
 -                or not state.verifies_alone
 -            ):
-+        state.earlier_conf = None
+-                sizer.interrupt()
+-                state.earlier_conf = None
+-            elif int(state.drafts.shape[0]) != sizer.max_depth:
+-                sizer.begin_fixed()
+-                state.earlier_conf = None
+-            else:
+-                earlier, state.earlier_conf = state.earlier_conf, conf
+-                sizer.begin(None if earlier is None else earlier.tolist())
+-                state.live_depth = sizer.depth(conf)
+-                limit = sizer.max_depth
+-        _clip_block_drafts(state, limit)
+-    elif not clipped and sizer is not None:
+-        sizer.interrupt()
+         state.earlier_conf = None
 +    else:
 +        clipped = (
 +            reads and verify_result is None and _read_block_depth(state, sizer, sync)
@@ -1843,20 +2031,7 @@
 +            # copy longer than the block is not the drafter's block to clip.
 +            limit = state.controller.cur if state.controller is not None else state.depth
 +            if reads:
-                 sizer.interrupt()
--                state.earlier_conf = None
--            elif int(state.drafts.shape[0]) != sizer.max_depth:
--                sizer.begin_fixed()
--                state.earlier_conf = None
--            else:
--                earlier, state.earlier_conf = state.earlier_conf, conf
--                sizer.begin(None if earlier is None else earlier.tolist())
--                state.live_depth = sizer.depth(conf)
--                limit = sizer.max_depth
--        _clip_block_drafts(state, limit)
--    elif not clipped and sizer is not None:
--        sizer.interrupt()
--        state.earlier_conf = None
++                sizer.interrupt()
 +            elif sizer is not None:
 +                conf = getattr(state.draft_accept_lps, "conf", None)
 +                if (

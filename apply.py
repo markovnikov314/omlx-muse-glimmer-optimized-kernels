@@ -32,14 +32,14 @@ DEFAULT_BACKUP_DIR = pathlib.Path.home() / ".omlx-turbo-backups" / "0.8.7"
 # rel_path -> (stock_omlx_0_8_7_sha256_prefix, full_patched_sha256_prefix)
 MANIFEST: dict[str, tuple[str, str]] = {
     "custom_kernels/nax_skinny_qmm.py": ("04c2d91cf1ae33f1", "3753dbaf038fa9a6"),
-    "patches/qwen35_packed_linear.py": ("9ffa309fc185fc4b", "5cc56f8170e68465"),
+    "patches/qwen35_packed_linear.py": ("9ffa309fc185fc4b", "63a318f05d39ffd8"),
     "patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py": (
         "47ffa08711370990",
         "55cbc7d379e5fd22",
     ),
     "speculative/dflash/variants.py": ("7aefa53940948751", "531c0f0eeace7b60"),
     "speculative/dflash/depth.py": ("3db75d4056c346fe", "745207bfe0c9994c"),
-    "speculative/dflash/vocabulary.py": ("13ea7e5ec3e61fe4", "e67fcad8ad87a5f1"),
+    "speculative/dflash/vocabulary.py": ("13ea7e5ec3e61fe4", "f8a9d4f6eb35beb6"),
     "speculative/dflash/kernels.py": ("9231ef623a5e71fc", "2d1fb2d3cb910af7"),
     "speculative/dflash/selection.py": ("3f5dcfd0f92924e4", "bae7859d16f03e5c"),
     "patches/mlx_lm_mtp/batch_generator.py": ("3f316738584e1e44", "34e29858a86af5ec"),

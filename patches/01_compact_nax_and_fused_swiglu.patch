@@ -1,9 +1,11 @@
 --- a/custom_kernels/nax_skinny_qmm.py
 +++ b/custom_kernels/nax_skinny_qmm.py
-@@ -232,6 +232,243 @@
+@@ -230,8 +230,245 @@
+         header=NAX_TILE_HEADER,
+         source=_SOURCE,
      )
- 
- 
++
++
 +_SWIGLU_SOURCE = """
 +    using namespace omlx_nax;
 +    using Frag = BaseNAXFrag;
@@ -42,7 +44,7 @@
 +            bu_row[f][i] = bi + tile_u * GROUPS * TILE_N + col * 4;
 +        }
 +    }
-+
+ 
 +    const device T* xrow[RF][2];
 +    OMLX_NAX_UNROLL
 +    for (int t = 0; t < RF; ++t) {
@@ -51,7 +53,7 @@
 +            xrow[t][i] = x + ulong(min(16 * t + fm + 8 * i, M - 1)) * K + 16 * q4;
 +        }
 +    }
-+
+ 
 +    Frag::dtype_frag_t<float> acc_g[RF][2];
 +    Frag::dtype_frag_t<float> acc_u[RF][2];
 +    OMLX_NAX_UNROLL
@@ -269,7 +271,63 @@
  
 --- a/patches/qwen35_packed_linear.py
 +++ b/patches/qwen35_packed_linear.py
-@@ -505,10 +505,17 @@
+@@ -326,6 +326,42 @@
+             text = f.read().replace("#pragma once", "")
+         parts.append(re.sub(r'#include\s+"mlx/[^"]+"', "", text))
+     return "\n".join(parts)
++
++
++_GATHER_PACK_SOURCE = """
++    const uint r = thread_position_in_grid.x;
++    const uint q = thread_position_in_grid.y;
++    constexpr uint QUADS = GROUPS / 4;
++    const uint valid_n = uint(ids_shape[0]);
++    const uint src_n = uint(in_sc_shape[0] / GROUPS);
++    const ulong dst_tile = ulong(r / TILE_N);
++    const ulong dst_col = ulong(r % TILE_N);
++    const ulong dst_a = ((dst_tile * QUADS + q) * TILE_N + dst_col) * 4;
++    if (r < valid_n) {
++        const uint src = min(ids[r], src_n - 1u);
++        const ulong src_tile = ulong(src / TILE_N);
++        const ulong src_col = ulong(src % TILE_N);
++        const ulong src_a = ((src_tile * QUADS + q) * TILE_N + src_col) * 4;
++        for (int k = 0; k < 4; ++k) {
++            out_sc[dst_a + k] = in_sc[src_a + k];
++            out_bi[dst_a + k] = in_bi[src_a + k];
++            const uint g = q * 4 + uint(k);
++            const ulong dst_w = ((dst_tile * GROUPS + g) * TILE_N + dst_col) * 2;
++            const ulong src_w = ((src_tile * GROUPS + g) * TILE_N + src_col) * 2;
++            ((device uint4*)out_w)[dst_w]     = ((const device uint4*)in_w)[src_w];
++            ((device uint4*)out_w)[dst_w + 1] = ((const device uint4*)in_w)[src_w + 1];
++        }
++    } else {
++        for (int k = 0; k < 4; ++k) {
++            out_sc[dst_a + k] = bfloat(0.0f);
++            out_bi[dst_a + k] = bfloat(0.0f);
++            const uint g = q * 4 + uint(k);
++            const ulong dst_w = ((dst_tile * GROUPS + g) * TILE_N + dst_col) * 2;
++            ((device uint4*)out_w)[dst_w]     = uint4(0u);
++            ((device uint4*)out_w)[dst_w + 1] = uint4(0u);
++        }
++    }
++"""
+ 
+ 
+ def _kernels():
+@@ -356,6 +392,12 @@
+             header=_steel_header(),
+             source=_GEMM_SOURCE,
+         )
++        _KERNELS["gather_pack"] = mx.fast.metal_kernel(
++            name="omlx_qwen35_gather_pack",
++            input_names=["in_w", "in_sc", "in_bi", "ids"],
++            output_names=["out_w", "out_sc", "out_bi"],
++            source=_GATHER_PACK_SOURCE,
++        )
+     return _KERNELS
+ 
+ 
+@@ -505,10 +547,17 @@
      ``_tile0`` is the first tile of this projection inside the store.
      """
  
@@ -288,7 +346,7 @@
          self.bits = 4
          self.group_size = 64
          self._store = store
-@@ -536,7 +543,12 @@
+@@ -536,7 +585,12 @@
              self.input_dims,
              self.output_dims,
          )
@@ -302,12 +360,10 @@
  
      def quantized_rows(self, ids: mx.array):
          """``QuantizedLinear`` weight, scales and biases of output rows ``ids``."""
-@@ -562,6 +574,41 @@
-             scales.reshape(n, groups),
-             biases.reshape(n, groups),
+@@ -564,6 +618,41 @@
          )
-+
-+
+ 
+ 
 +def project_swiglu(gate: Any, up: Any, x: mx.array):
 +    """Fused ``silu(gate(x)) * up(x)`` via NAX when M in [MIN_ROWS, MAX_ROWS], else None."""
 +    if not (isinstance(gate, PackedLinear) and isinstance(up, PackedLinear)):
@@ -341,10 +397,12 @@
 +        bi = store.bi[first * affine : (first + tiles) * affine]
 +    y = nax_skinny_qmm.skinny_swiglu(x2, w, sc, bi, store.K, n_half, tile_n=TILE_N)
 +    return y.reshape(*x.shape[:-1], n_half).astype(x.dtype)
- 
- 
++
++
  def project(linears, x: mx.array):
-@@ -599,6 +646,59 @@
+     """Outputs of adjacent packed projections sharing one store, or None.
+ 
+@@ -599,6 +688,116 @@
      return tuple(outputs)
  
  
@@ -369,42 +427,99 @@
 +    """Pack raw 4-bit gs=64 weight/scales/biases, padding output rows to TILE_N."""
 +    valid_n = int(weight.shape[0])
 +    pad = (-valid_n) % TILE_N
-+    if pad:
-+        weight = mx.concatenate(
-+            [weight, mx.zeros((pad, weight.shape[1]), dtype=weight.dtype)], axis=0
-+        )
-+        scales = mx.concatenate(
-+            [scales, mx.zeros((pad, scales.shape[1]), dtype=scales.dtype)], axis=0
-+        )
-+        biases = mx.concatenate(
-+            [biases, mx.zeros((pad, biases.shape[1]), dtype=biases.dtype)], axis=0
-+        )
 +    K = int(weight.shape[1]) * 8
 +    n = valid_n + pad
 +    groups = K // 64
 +    tiles = n // TILE_N
-+    codes = weight.view(mx.uint8).reshape(tiles, TILE_N, groups, 32)
 +
-+    def affine(a):
-+        a = a.reshape(tiles, TILE_N, groups // 4, 4).transpose(0, 2, 1, 3)
-+        return mx.contiguous(a).reshape(-1)
++    def _pad(a: mx.array) -> mx.array:
++        if not pad:
++            return a
++        return mx.concatenate(
++            [a, mx.zeros((pad, a.shape[1]), dtype=a.dtype)], axis=0
++        )
++
++    def _pack_affine(a: mx.array) -> mx.array:
++        a = _pad(a).reshape(tiles, TILE_N, groups // 4, 4).transpose(0, 2, 1, 3)
++        out = mx.contiguous(a).reshape(-1)
++        mx.eval(out)
++        return out
 +
 +    store = _PackedStore()
 +    store.K = K
 +    store.N = n
++    w_pad = _pad(weight)
++    codes = w_pad.view(mx.uint8).reshape(tiles, TILE_N, groups, 32)
 +    store.w = mx.contiguous(codes.transpose(0, 2, 1, 3)).reshape(-1)
-+    store.sc = affine(scales)
-+    store.bi = affine(biases)
-+    mx.eval(store.w, store.sc, store.bi)
++    mx.eval(store.w)
++    del w_pad, codes
++    store.sc = _pack_affine(scales)
++    store.bi = _pack_affine(biases)
 +    pl = PackedLinear(store, 0, n, valid_output_dims=valid_n if pad else None)
 +    mx.eval(pl.packed_weight, pl.packed_scales, pl.packed_biases)
 +    return pl
 +
 +
++def pack_rows_from_packed(head: PackedLinear, raw_ids) -> PackedLinear:
++    """Pack selected output rows of a ``PackedLinear`` in a single pass.
++
++    On Metal GPU, gathers directly from the source tile layout into the
++    destination tile layout without intermediate weight buffers (avoiding the
++    ~3x transient peak spike of ``quantized_rows`` + ``pack_arrays_padded``).
++    Falls back to pure-MLX gather + pack when Metal GPU is unavailable (e.g. CPU).
++    """
++    ids_u32 = (
++        raw_ids.astype(mx.uint32).reshape(-1)
++        if isinstance(raw_ids, mx.array)
++        else mx.array(raw_ids, dtype=mx.uint32).reshape(-1)
++    )
++    valid_n = int(ids_u32.shape[0])
++    if valid_n <= 0:
++        raise ValueError("pack_rows_from_packed requires at least one row id")
++    if mx.default_device() == mx.gpu and mx.metal.is_available():
++        padded_n = -(-valid_n // TILE_N) * TILE_N
++        out_tiles = padded_n // TILE_N
++        K = head.input_dims
++        groups = K // 64
++        out_w, out_sc, out_bi = _kernels()["gather_pack"](
++            inputs=[
++                mx.contiguous(head.packed_weight),
++                mx.contiguous(head.packed_scales),
++                mx.contiguous(head.packed_biases),
++                mx.contiguous(ids_u32),
++            ],
++            template=[
++                ("GROUPS", groups),
++                ("TILE_N", TILE_N),
++            ],
++            grid=(padded_n, groups // 4, 1),
++            threadgroup=(TILE_N, 1, 1),
++            output_shapes=[
++                (out_tiles * groups * TILE_N * 32,),
++                (out_tiles * groups * TILE_N,),
++                (out_tiles * groups * TILE_N,),
++            ],
++            output_dtypes=[mx.uint8, mx.bfloat16, mx.bfloat16],
++        )
++        mx.eval(out_w, out_sc, out_bi)
++        store = _PackedStore()
++        store.K = K
++        store.N = padded_n
++        store.w, store.sc, store.bi = out_w, out_sc, out_bi
++        return PackedLinear(
++            store,
++            0,
++            padded_n,
++            valid_output_dims=valid_n if padded_n != valid_n else None,
++        )
++    w, sc, bi = head.quantized_rows(ids_u32.astype(mx.int32))
++    return pack_arrays_padded(w, sc, bi)
++
++
  def eligible(linear: Any) -> bool:
      return (
          type(linear) is nn.QuantizedLinear
-@@ -649,7 +749,7 @@
+@@ -649,7 +848,7 @@
  _LAYER_GROUPS = (
      ("linear_attn", ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")),
      ("linear_attn", ("out_proj",)),
@@ -413,7 +528,7 @@
      ("self_attn", ("o_proj",)),
      ("mlp", ("gate_proj", "up_proj")),
      ("mlp", ("down_proj",)),
-@@ -723,6 +823,10 @@
+@@ -723,6 +922,10 @@
          language.lm_head = _pack([head])[0]
          count += 1
          _sync_and_clear_cache()
@@ -424,13 +539,13 @@
      if count:
          start = time.perf_counter()
          warmup(model)
-@@ -760,13 +864,37 @@
+@@ -760,13 +963,37 @@
          for rows in _WARM_ROWS:
              x = mx.zeros((rows, K), dtype=mx.bfloat16)
              mx.eval(packed_matmul(x, *arrays, K, N))
 +    # Also warm fused SwiGLU NAX kernel for 2-projection gate+up stores
 +    from ..custom_kernels import nax_skinny_qmm
-+
+ 
 +    swiglu_shapes: dict = {}
 +    for _, module in model.named_modules():
 +        g = getattr(module, "gate_proj", None)
@@ -453,7 +568,7 @@
 +            x = mx.zeros((rows, K), dtype=mx.bfloat16)
 +            mx.eval(nax_skinny_qmm.skinny_swiglu(x, *arrays, K, n_half, tile_n=TILE_N))
  
- 
++
  def enabled(model: Any) -> bool:
      """Dense Qwen3.5-family text model on a GPU with the NAX tensor unit."""
      language = getattr(model, "language_model", model)

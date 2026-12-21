@@ -162,7 +162,7 @@ Tested live on the Full Stack (`Affine8` KV) across single-image OCR + colored s
 
 ---
 
-### 4. Paired Greedy vs. Sampled Tree Benchmark (Stage 2 vs. Pre-Fix Stage 3 vs. Unbiased Stochastic Tree)
+### 4. Paired Greedy vs. Sampled Tree Benchmark (Stage 2 1D vs. Full Stack Stage 3)
 
 Measured with identical BF16 KV cache and `--no-cache` cold prefix caches across 2 repeated trials per prompt (`max_tokens=384`) after warmup:
 
@@ -170,17 +170,15 @@ Measured with identical BF16 KV cache and `--no-cache` cold prefix caches across
 
 | Configuration | Mean Decode | Total Wall | $\tau$ (tok/cyc) | ms/cyc | Mean Chain | Sib Hit Rate | Steady / Peak GPU |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Stage 2** (stock 1D adaptive) | `30.69 t/s` | `85.4 s` | `3.90` | `126.5 ms` | — | — | `19,794.9 / 20,202.6 MB` |
-| **Original Stage 3 (`fbcd669`)** | `32.96 t/s` | `80.2 s` | `4.24` | `135.2 ms` | `10.92` | `39.7%` | `19,795.0 / 20,202.6 MB` |
-| **Unbiased Stochastic Tree (Stage 3)** | **`32.58 t/s`** | **`81.2 s`** | **`4.24`** | `136.6 ms` | **`10.92`** | **`39.7%`** | **`19,795.0 / 20,202.6 MB`** |
+| **Stage 2** *(stock 1D adaptive)* | `30.69 t/s` | `85.4 s` | `3.90` | `126.5 ms` | — | — | `19,794.9 / 20,202.6 MB` |
+| **Full Stack (Stage 3, GPU tree)** | **`32.58 t/s`** *(+6.2%)* | **`81.2 s`** | **`4.24`** | `136.6 ms` | **`10.92`** | **`39.7%`** | **`19,795.0 / 20,202.6 MB`** |
 
 - **Sampled block (4 prompts × 2 repeats = 8 runs: 2× `temp=0.7, top_p=0.95` + 2× `temp=0.7–0.8, top_k=40, top_p=0.95`):**
 
 | Configuration | Mean Decode | Total Wall | $\tau$ (tok/cyc) | ms/cyc | Mean Chain | Sib Hit Rate | Steady / Peak GPU |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Stage 2** (stock 1D adaptive) | `21.06 t/s` | `154.1 s` | `2.81` | `129.4 ms` | — | — | `19,819.9 / 20,150.8 MB` |
-| **Original Stage 3 (`fbcd669`, biased)** | `22.94 t/s` | `141.2 s` | `3.21` | `137.5 ms` | `9.83` | `27.8%` | `19,820.0 / 20,150.8 MB` |
-| **Unbiased Stochastic Tree (Stage 3)** | **`25.12 t/s`** | **`131.0 s`** | **`3.43`** | **`136.8 ms`** | **`9.73`** | **`28.8%`** | **`19,820.0 / 20,150.8 MB`** |
+| **Stage 2** *(stock 1D adaptive)* | `21.06 t/s` | `154.1 s` | `2.81` | `129.4 ms` | — | — | `19,819.9 / 20,150.8 MB` |
+| **Full Stack (Stage 3, GPU tree)** | **`25.12 t/s`** *(+19.3%)* | **`131.0 s`** | **`3.43`** | `136.8 ms` | **`9.73`** | **`28.8%`** | **`19,820.0 / 20,150.8 MB`** |
 
 ---
 

@@ -1,0 +1,597 @@
+--- a/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py
++++ b/patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py
+@@ -1,3 +1,5 @@
++import functools
++import struct
+ from typing import Any, Optional
+ 
+ import mlx.core as mx
+@@ -17,9 +19,180 @@
+ 
+ from .config import TextConfig
+ 
++try:
++    from omlx.patches.qwen35_packed_linear import (
++        project as _packed_project,
++        project_swiglu as _packed_swiglu,
++    )
++except Exception:
++    _packed_project = None
++    _packed_swiglu = None
++
++_CRMS_HEADER = "#include <metal_stdlib>\nusing namespace metal;\n"
++
++_CRMS_SINGLE_SRC = r"""
++    constexpr int TG = 256;
++    const float eps = as_type<float>(uint(EPS_BITS));
++    const int row = int(threadgroup_position_in_grid.x);
++    const int tid = int(thread_index_in_threadgroup);
++    const int sg  = int(simdgroup_index_in_threadgroup);
++    const int lane = int(thread_index_in_simdgroup);
++    const device bfloat* xp = x + ulong(row) * D;
++    device bfloat* yp = y + ulong(row) * D;
++    float sum_sq = 0.0f;
++    for (int i = tid * 4; i < D; i += TG * 4) {
++        const float4 xf = float4(*(const device vec<bfloat, 4>*)(xp + i));
++        sum_sq += dot(xf, xf);
++    }
++    sum_sq = simd_sum(sum_sq);
++    threadgroup float sbuf[8];
++    if (lane == 0) sbuf[sg] = sum_sq;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (sg == 0) {
++        float t = simd_sum((lane < 8) ? sbuf[lane] : 0.0f);
++        if (lane == 0) sbuf[0] = rsqrt(t / float(D) + eps);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    const float inv = sbuf[0];
++    for (int i = tid * 4; i < D; i += TG * 4) {
++        const float4 xf = float4(*(const device vec<bfloat, 4>*)(xp + i));
++        const float4 wf = float4(*(const device vec<WT, 4>*)(w + i));
++        *(device vec<bfloat, 4>*)(yp + i) = vec<bfloat, 4>(xf * inv * (1.0f + wf));
++    }
++"""
++
++_CRMS_RES_SRC = r"""
++    constexpr int TG = 256;
++    const float eps = as_type<float>(uint(EPS_BITS));
++    const int row = int(threadgroup_position_in_grid.x);
++    const int tid = int(thread_index_in_threadgroup);
++    const int sg  = int(simdgroup_index_in_threadgroup);
++    const int lane = int(thread_index_in_simdgroup);
++    const device bfloat* rp = res + ulong(row) * D;
++    const device bfloat* xp = x + ulong(row) * D;
++    device bfloat* yp = y + ulong(row) * D;
++    float sum_sq = 0.0f;
++    for (int i = tid * 4; i < D; i += TG * 4) {
++        const float4 xf = float4(*(const device vec<bfloat, 4>*)(xp + i));
++        sum_sq += dot(xf, xf);
++    }
++    sum_sq = simd_sum(sum_sq);
++    threadgroup float sbuf[8];
++    if (lane == 0) sbuf[sg] = sum_sq;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (sg == 0) {
++        float t = simd_sum((lane < 8) ? sbuf[lane] : 0.0f);
++        if (lane == 0) sbuf[0] = rsqrt(t / float(D) + eps);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    const float inv = sbuf[0];
++    for (int i = tid * 4; i < D; i += TG * 4) {
++        const float4 rf = float4(*(const device vec<bfloat, 4>*)(rp + i));
++        const float4 xf = float4(*(const device vec<bfloat, 4>*)(xp + i));
++        const float4 wf = float4(*(const device vec<WT, 4>*)(w + i));
++        const float4 normed = float4(vec<bfloat, 4>(xf * inv * (1.0f + wf)));
++        *(device vec<bfloat, 4>*)(yp + i) = vec<bfloat, 4>(rf + normed);
++    }
++"""
++
++_CRMS_PREP_SRC = r"""
++    constexpr int TG = 256;
++    const float eps1 = as_type<float>(uint(EPS1_BITS));
++    const float eps2 = as_type<float>(uint(EPS2_BITS));
++    const int row = int(threadgroup_position_in_grid.x);
++    const int tid = int(thread_index_in_threadgroup);
++    const int sg  = int(simdgroup_index_in_threadgroup);
++    const int lane = int(thread_index_in_simdgroup);
++    const device bfloat* rp = res + ulong(row) * D;
++    const device bfloat* ap = attn + ulong(row) * D;
++    device bfloat* hp = h_out + ulong(row) * D;
++    device bfloat* mp = m_out + ulong(row) * D;
++    float sum_sq1 = 0.0f;
++    for (int i = tid * 4; i < D; i += TG * 4) {
++        const float4 af = float4(*(const device vec<bfloat, 4>*)(ap + i));
++        sum_sq1 += dot(af, af);
++    }
++    sum_sq1 = simd_sum(sum_sq1);
++    threadgroup float sbuf1[8];
++    threadgroup float sbuf2[8];
++    if (lane == 0) sbuf1[sg] = sum_sq1;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (sg == 0) {
++        float t = simd_sum((lane < 8) ? sbuf1[lane] : 0.0f);
++        if (lane == 0) sbuf1[0] = rsqrt(t / float(D) + eps1);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    const float inv1 = sbuf1[0];
++
++    float sum_sq2 = 0.0f;
++    for (int i = tid * 4; i < D; i += TG * 4) {
++        const float4 rf = float4(*(const device vec<bfloat, 4>*)(rp + i));
++        const float4 af = float4(*(const device vec<bfloat, 4>*)(ap + i));
++        const float4 w1f = float4(*(const device vec<WT1, 4>*)(w1 + i));
++        const float4 n1 = float4(vec<bfloat, 4>(af * inv1 * (1.0f + w1f)));
++        const vec<bfloat, 4> hb = vec<bfloat, 4>(rf + n1);
++        *(device vec<bfloat, 4>*)(hp + i) = hb;
++        const float4 hf = float4(hb);
++        sum_sq2 += dot(hf, hf);
++    }
++    sum_sq2 = simd_sum(sum_sq2);
++    if (lane == 0) sbuf2[sg] = sum_sq2;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (sg == 0) {
++        float t = simd_sum((lane < 8) ? sbuf2[lane] : 0.0f);
++        if (lane == 0) sbuf2[0] = rsqrt(t / float(D) + eps2);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    const float inv2 = sbuf2[0];
++
++    for (int i = tid * 4; i < D; i += TG * 4) {
++        const float4 hf = float4(*(const device vec<bfloat, 4>*)(hp + i));
++        const float4 w2f = float4(*(const device vec<WT2, 4>*)(w2 + i));
++        *(device vec<bfloat, 4>*)(mp + i) = vec<bfloat, 4>(hf * inv2 * (1.0f + w2f));
++    }
++"""
++
++
++@functools.cache
++def _k_crms_single():
++    return mx.fast.metal_kernel(
++        name="mg_crms_single",
++        input_names=["x", "w"],
++        output_names=["y"],
++        header=_CRMS_HEADER,
++        source=_CRMS_SINGLE_SRC,
++    )
++
++
++@functools.cache
++def _k_crms_res():
++    return mx.fast.metal_kernel(
++        name="mg_crms_res",
++        input_names=["res", "x", "w"],
++        output_names=["y"],
++        header=_CRMS_HEADER,
++        source=_CRMS_RES_SRC,
++    )
++
++
++@functools.cache
++def _k_crms_prep():
++    return mx.fast.metal_kernel(
++        name="mg_crms_prep",
++        input_names=["res", "attn", "w1", "w2"],
++        output_names=["h_out", "m_out"],
++        header=_CRMS_HEADER,
++        source=_CRMS_PREP_SRC,
++    )
++
++
++@functools.cache
++def _f32_bits(val: float) -> int:
++    return int(struct.unpack("I", struct.pack("f", float(val)))[0])
++
+ 
+ @mx.compile
+-def _centered_rms_norm(x: mx.array, weight: mx.array, eps: float) -> mx.array:
++def _centered_rms_norm_ref(x: mx.array, weight: mx.array, eps: float) -> mx.array:
+     dtype = x.dtype
+     x = x.astype(mx.float32)
+     variance = mx.mean(mx.square(x), axis=-1, keepdims=True)
+@@ -28,7 +201,29 @@
+     return x.astype(dtype)
+ 
+ 
+-@mx.compile
++def _centered_rms_norm(x: mx.array, weight: mx.array, eps: float) -> mx.array:
++    D = int(x.shape[-1])
++    if (
++        mx.default_device() == mx.gpu
++        and x.dtype == mx.bfloat16
++        and weight.dtype in (mx.bfloat16, mx.float32)
++        and weight.shape == (D,)
++        and D % 4 == 0
++        and x.size > 0
++    ):
++        rows = x.size // D
++        (y,) = _k_crms_single()(
++            inputs=[mx.contiguous(x), mx.contiguous(weight)],
++            template=[("D", D), ("EPS_BITS", _f32_bits(eps)), ("WT", weight.dtype)],
++            grid=(rows * 256, 1, 1),
++            threadgroup=(256, 1, 1),
++            output_shapes=[x.shape],
++            output_dtypes=[mx.bfloat16],
++        )
++        return y
++    return _centered_rms_norm_ref(x, weight, eps)
++
++
+ def _prepare_mlp_input(
+     residual: mx.array,
+     attention_output: mx.array,
+@@ -37,30 +232,85 @@
+     post_attention_eps: float,
+     pre_feedforward_eps: float,
+ ) -> tuple[mx.array, mx.array]:
+-    hidden_states = residual + _centered_rms_norm(
+-        attention_output,
+-        post_attention_weight,
+-        post_attention_eps,
+-    )
+-    mlp_input = _centered_rms_norm(
+-        hidden_states,
+-        pre_feedforward_weight,
+-        pre_feedforward_eps,
++    D = int(residual.shape[-1])
++    if (
++        mx.default_device() == mx.gpu
++        and residual.shape == attention_output.shape
++        and residual.dtype == mx.bfloat16
++        and attention_output.dtype == mx.bfloat16
++        and post_attention_weight.dtype in (mx.bfloat16, mx.float32)
++        and pre_feedforward_weight.dtype in (mx.bfloat16, mx.float32)
++        and post_attention_weight.shape == (D,)
++        and pre_feedforward_weight.shape == (D,)
++        and D % 4 == 0
++        and residual.size > 0
++    ):
++        rows = residual.size // D
++        return _k_crms_prep()(
++            inputs=[
++                mx.contiguous(residual),
++                mx.contiguous(attention_output),
++                mx.contiguous(post_attention_weight),
++                mx.contiguous(pre_feedforward_weight),
++            ],
++            template=[
++                ("D", D),
++                ("EPS1_BITS", _f32_bits(post_attention_eps)),
++                ("EPS2_BITS", _f32_bits(pre_feedforward_eps)),
++                ("WT1", post_attention_weight.dtype),
++                ("WT2", pre_feedforward_weight.dtype),
++            ],
++            grid=(rows * 256, 1, 1),
++            threadgroup=(256, 1, 1),
++            output_shapes=[residual.shape, residual.shape],
++            output_dtypes=[mx.bfloat16, mx.bfloat16],
++        )
++    hidden_states = residual + _centered_rms_norm_ref(
++        attention_output, post_attention_weight, post_attention_eps
++    )
++    mlp_input = _centered_rms_norm_ref(
++        hidden_states, pre_feedforward_weight, pre_feedforward_eps
+     )
+     return hidden_states, mlp_input
+ 
+ 
+-@mx.compile
+ def _finish_mlp(
+     residual: mx.array,
+     mlp_output: mx.array,
+     post_feedforward_weight: mx.array,
+     post_feedforward_eps: float,
+ ) -> mx.array:
+-    return residual + _centered_rms_norm(
+-        mlp_output,
+-        post_feedforward_weight,
+-        post_feedforward_eps,
++    D = int(residual.shape[-1])
++    if (
++        mx.default_device() == mx.gpu
++        and residual.shape == mlp_output.shape
++        and residual.dtype == mx.bfloat16
++        and mlp_output.dtype == mx.bfloat16
++        and post_feedforward_weight.dtype in (mx.bfloat16, mx.float32)
++        and post_feedforward_weight.shape == (D,)
++        and D % 4 == 0
++        and residual.size > 0
++    ):
++        rows = residual.size // D
++        (y,) = _k_crms_res()(
++            inputs=[
++                mx.contiguous(residual),
++                mx.contiguous(mlp_output),
++                mx.contiguous(post_feedforward_weight),
++            ],
++            template=[
++                ("D", D),
++                ("EPS_BITS", _f32_bits(post_feedforward_eps)),
++                ("WT", post_feedforward_weight.dtype),
++            ],
++            grid=(rows * 256, 1, 1),
++            threadgroup=(256, 1, 1),
++            output_shapes=[residual.shape],
++            output_dtypes=[mx.bfloat16],
++        )
++        return y
++    return residual + _centered_rms_norm_ref(
++        mlp_output, post_feedforward_weight, post_feedforward_eps
+     )
+ 
+ 
+@@ -95,6 +345,14 @@
+         self.down_proj = nn.Linear(args.intermediate_size, args.hidden_size, bias=False)
+ 
+     def __call__(self, x: mx.array) -> mx.array:
++        if _packed_swiglu is not None:
++            fused = _packed_swiglu(self.gate_proj, self.up_proj, x)
++            if fused is not None:
++                return self.down_proj(fused)
++        if _packed_project is not None:
++            pair = _packed_project((self.gate_proj, self.up_proj), x)
++            if pair is not None:
++                return self.down_proj(swiglu(pair[0], pair[1]))
+         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
+ 
+ 
+@@ -145,9 +403,21 @@
+         cache: Optional[Any] = None,
+     ) -> mx.array:
+         batch, length, _ = x.shape
+-        queries = self.q_proj(x).reshape(batch, length, self.n_heads, self.head_dim)
+-        keys = self.k_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
+-        values = self.v_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
++        gate_out = None
++        fused = (
++            _packed_project((self.q_proj, self.k_proj, self.v_proj, self.gate_proj), x)
++            if _packed_project is not None
++            else None
++        )
++        if fused is not None:
++            q_out, k_out, v_out, gate_out = fused
++            queries = q_out.reshape(batch, length, self.n_heads, self.head_dim)
++            keys = k_out.reshape(batch, length, self.n_kv_heads, self.head_dim)
++            values = v_out.reshape(batch, length, self.n_kv_heads, self.head_dim)
++        else:
++            queries = self.q_proj(x).reshape(batch, length, self.n_heads, self.head_dim)
++            keys = self.k_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
++            values = self.v_proj(x).reshape(batch, length, self.n_kv_heads, self.head_dim)
+ 
+         queries = self.qk_norm(queries)
+         queries = (queries.astype(mx.float32) * self.qk_scale_factor).astype(
+@@ -174,7 +444,7 @@
+             mask=mask,
+         )
+         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+-        output = output * mx.sigmoid(self.gate_proj(x))
++        output = output * mx.sigmoid(gate_out if gate_out is not None else self.gate_proj(x))
+         return self.o_proj(output)
+ 
+ 
+@@ -249,7 +519,9 @@
+         if cache is None:
+             cache = [None] * len(self.layers)
+ 
+-        full_mask = create_attention_mask(hidden_states, cache[self.full_attention_idx])
++        full_mask = create_attention_mask(
++            hidden_states, cache[self.full_attention_idx]
++        )
+         sliding_mask = None
+         if self.sliding_attention_idx is not None:
+             sliding_mask = create_attention_mask(
+--- a/speculative/dflash/variants.py
++++ b/speculative/dflash/variants.py
+@@ -17,7 +17,7 @@
+ import numpy as np
+ from mlx_vlm.models.rope_utils import initialize_rope
+ 
+-from ...patches import qwen35_verify_qmm
++from ...patches import qwen35_packed_linear, qwen35_verify_qmm
+ 
+ 
+ def gated_mlp(mlp, x: mx.array) -> mx.array:
+@@ -28,14 +28,21 @@
+     # (MiniMax SwiGLU-OAI) run their module.
+     if (
+         gate is not None
++        and up is not None
+         and not hasattr(mlp, "act_fn")
+-        and qwen35_verify_qmm.sg8_swiglu_eligible(gate, up, x)
+     ):
+-        batch, length, width = x.shape
+-        hidden = qwen35_verify_qmm.vk_swiglu_sg8(
+-            x.reshape(batch * length, width), gate, up
+-        )
+-        return mlp.down_proj(hidden.reshape(batch, length, -1))
++        fused = qwen35_packed_linear.project_swiglu(gate, up, x)
++        if fused is not None:
++            return mlp.down_proj(fused)
++        pair = qwen35_packed_linear.project((gate, up), x)
++        if pair is not None:
++            return mlp.down_proj(nn.silu(pair[0]) * pair[1])
++        if qwen35_verify_qmm.sg8_swiglu_eligible(gate, up, x):
++            batch, length, width = x.shape
++            hidden = qwen35_verify_qmm.vk_swiglu_sg8(
++                x.reshape(batch * length, width), gate, up
++            )
++            return mlp.down_proj(hidden.reshape(batch, length, -1))
+     return mlp(x)
+ 
+ 
+@@ -68,6 +75,11 @@
+     if fused is None:
+         project_kv = getattr(attn, "_project_kv", None)
+         if project_kv is None:
++            blk = qwen35_packed_linear.project((attn.q_proj, attn.k_proj, attn.v_proj), x)
++            if blk is not None:
++                ctx_kv = qwen35_packed_linear.project((attn.k_proj, attn.v_proj), context)
++                if ctx_kv is not None:
++                    return (blk[0], ctx_kv[0], ctx_kv[1], blk[1], blk[2])
+             return (
+                 attn.q_proj(x),
+                 attn.k_proj(context),
+--- a/speculative/dflash/depth.py
++++ b/speculative/dflash/depth.py
+@@ -439,8 +439,8 @@
+     WIDE_UNTIL = 1.6
+     WIDE_OVERHEAD = 1.25
+     WIDE_SAMPLES = 8
+-    READ_WIDE_FROM = 0.5
+-    READ_WIDE_UNTIL = 0.4
++    READ_WIDE_FROM = 0.25
++    READ_WIDE_UNTIL = 0.20
+     READ_COST_SAMPLES = 2
+     READ_ROOM = 0.2
+     READ_ROOM_SAMPLES = 4
+--- a/speculative/dflash/vocabulary.py
++++ b/speculative/dflash/vocabulary.py
+@@ -294,6 +294,7 @@
+     pad: int
+     vocab: int
+     first_use: bool = True
++    packed_head: object | None = None
+ 
+ 
+ class DraftVocabulary:
+@@ -301,13 +302,16 @@
+ 
+     def __init__(
+         self,
+-        head: nn.QuantizedLinear,
++        head,
+         segments: list[_Segment],
+         segment_of: np.ndarray,
+         always: list[int],
++        vocab: int,
++        first_added: int,
+     ):
+         self.head = head
+-        self.vocab = int(head.weight.shape[0])
++        self.vocab = vocab
++        self._first_added = first_added
+         self._segments = segments
+         self._segment_of = segment_of
+         self._always = tuple(always)
+@@ -322,9 +326,17 @@
+ 
+         Head rows from ``valid_vocab_size`` on are padding and are never scored.
+         """
+-        if not isinstance(head, nn.QuantizedLinear) or "bias" in head:
+-            return None
+-        vocab = min(int(head.weight.shape[0]), int(valid_vocab_size or 2**62))
++        from ...patches.qwen35_packed_linear import PackedLinear
++
++        is_packed = isinstance(head, PackedLinear)
++        if not is_packed and (not isinstance(head, nn.QuantizedLinear) or "bias" in head):
++            return None
++        head_rows = (
++            int(head._valid_output_dims or head.output_dims)
++            if is_packed
++            else int(head.weight.shape[0])
++        )
++        vocab = min(head_rows, int(valid_vocab_size or 2**62))
+         listed = _list_tokens(tokenizer, vocab)
+         if listed is None:
+             return None
+@@ -344,7 +356,7 @@
+             sum(segments[index].rows for index in always),
+             vocab,
+         )
+-        return cls(head, segments, segment_of, always)
++        return cls(head, segments, segment_of, always, vocab, first_added)
+ 
+     def select(self, histories: Sequence[Sequence[int]]) -> Selection | None:
+         """Segments holding every row's recent tokens, or None for the whole head."""
+@@ -363,16 +375,46 @@
+         return self._selections[key]
+ 
+     def _make(self, key: tuple[int, ...]) -> Selection | None:
++        import os
++        from ...patches.qwen35_packed_linear import PackedLinear, pack_arrays_padded
++
+         segments = [self._segments[index] for index in key]
+-        rows = sum(segment.rows for segment in segments)
+-        if rows > _SELECTION_MAX_VOCAB_SHARE * self.vocab:
++        raw_ids = np.concatenate([segment.token_ids for segment in segments])
++        cap_env = os.environ.get("OMLX_DRAFT_VOCAB_CAP")
++        if cap_env:
++            cap = int(cap_env)
++            keep = (raw_ids < cap) | (raw_ids >= self._first_added)
++            raw_ids = raw_ids[keep]
++        rows = int(raw_ids.size)
++        if rows == 0 or rows > _SELECTION_MAX_VOCAB_SHARE * self.vocab:
+             return None
+         pad = -rows % _LOGIT_WIDTH_STEP
+-        ids = [segment.token_ids for segment in segments]
+-        ids.append(np.zeros((pad,), dtype=np.int32))
++        padded_ids = np.concatenate([raw_ids, np.zeros((pad,), dtype=np.int32)])
++        if isinstance(self.head, PackedLinear):
++            w, sc, bi = self.head.quantized_rows(mx.array(raw_ids, dtype=mx.int32))
++            packed_head = pack_arrays_padded(w, sc, bi)
++            return Selection(
++                operands=[],
++                ids=mx.array(padded_ids),
++                rows=rows,
++                pad=pad,
++                vocab=self.vocab,
++                packed_head=packed_head,
++            )
++        if cap_env:
++            r_arr = mx.array(raw_ids, dtype=mx.int32)
++            ops = [
++                (
++                    mx.take(self.head.weight, r_arr, axis=0),
++                    mx.take(self.head.scales, r_arr, axis=0),
++                    mx.take(self.head.biases, r_arr, axis=0),
++                )
++            ]
++        else:
++            ops = [part for index in key for part in self._segment_operands(index)]
+         return Selection(
+-            operands=[part for index in key for part in self._segment_operands(index)],
+-            ids=mx.array(np.concatenate(ids)),
++            operands=ops,
++            ids=mx.array(padded_ids),
+             rows=rows,
+             pad=pad,
+             vocab=self.vocab,
+@@ -412,21 +454,24 @@
+ 
+         The rows are scaled by ``multiplier`` and then soft-capped at ``softcap``.
+         """
+-        head = self.head
+-        parts = [
+-            mx.quantized_matmul(
+-                hidden,
+-                weight,
+-                scales=scales,
+-                biases=biases,
+-                transpose=True,
+-                group_size=head.group_size,
+-                bits=head.bits,
+-                mode=head.mode,
+-            )
+-            for weight, scales, biases in selection.operands
+-        ]
+-        logits = mx.concatenate(parts, axis=-1) * multiplier
++        if selection.packed_head is not None:
++            logits = selection.packed_head(hidden) * multiplier
++        else:
++            head = self.head
++            parts = [
++                mx.quantized_matmul(
++                    hidden,
++                    weight,
++                    scales=scales,
++                    biases=biases,
++                    transpose=True,
++                    group_size=head.group_size,
++                    bits=head.bits,
++                    mode=head.mode,
++                )
++                for weight, scales, biases in selection.operands
++            ]
++            logits = mx.concatenate(parts, axis=-1) * multiplier
+         if softcap:
+             logits = mx.tanh(logits / softcap) * softcap
+         if selection.pad:

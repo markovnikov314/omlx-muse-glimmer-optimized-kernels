@@ -1,0 +1,465 @@
+--- a/custom_kernels/nax_skinny_qmm.py
++++ b/custom_kernels/nax_skinny_qmm.py
+@@ -232,6 +232,243 @@
+     )
+ 
+ 
++_SWIGLU_SOURCE = """
++    using namespace omlx_nax;
++    using Frag = BaseNAXFrag;
++    constexpr int GROUPS = K / 64;
++    constexpr uint MASK = 15u;
++    constexpr int HALF_TILES = N_HALF / TILE_N;
++
++    const int M = x_shape[0];
++    const int sg = int(simdgroup_index_in_threadgroup);
++    const uint lane = thread_index_in_simdgroup;
++    const short2 coord = Frag::get_coord();
++    const int fm = coord.y;
++    const int fn = coord.x;
++    const int q4 = fn >> 2;
++    const int n0 = int(threadgroup_position_in_grid.x) * 32;
++
++    const device uchar* wg_row[2][2];
++    const device T* sg_row[2][2];
++    const device T* bg_row[2][2];
++    const device uchar* wu_row[2][2];
++    const device T* su_row[2][2];
++    const device T* bu_row[2][2];
++    OMLX_NAX_UNROLL
++    for (int f = 0; f < 2; ++f) {
++        OMLX_NAX_UNROLL
++        for (int i = 0; i < 2; ++i) {
++            const int n = n0 + 16 * f + fm + 8 * i;
++            const ulong tile_g = ulong(n / TILE_N);
++            const ulong tile_u = tile_g + ulong(HALF_TILES);
++            const int col = n % TILE_N;
++            wg_row[f][i] = (const device uchar*)w + (tile_g * GROUPS * TILE_N + col) * 32 + 8 * q4;
++            sg_row[f][i] = sc + tile_g * GROUPS * TILE_N + col * 4;
++            bg_row[f][i] = bi + tile_g * GROUPS * TILE_N + col * 4;
++            wu_row[f][i] = (const device uchar*)w + (tile_u * GROUPS * TILE_N + col) * 32 + 8 * q4;
++            su_row[f][i] = sc + tile_u * GROUPS * TILE_N + col * 4;
++            bu_row[f][i] = bi + tile_u * GROUPS * TILE_N + col * 4;
++        }
++    }
++
++    const device T* xrow[RF][2];
++    OMLX_NAX_UNROLL
++    for (int t = 0; t < RF; ++t) {
++        OMLX_NAX_UNROLL
++        for (int i = 0; i < 2; ++i) {
++            xrow[t][i] = x + ulong(min(16 * t + fm + 8 * i, M - 1)) * K + 16 * q4;
++        }
++    }
++
++    Frag::dtype_frag_t<float> acc_g[RF][2];
++    Frag::dtype_frag_t<float> acc_u[RF][2];
++    OMLX_NAX_UNROLL
++    for (int t = 0; t < RF; ++t) {
++        acc_g[t][0] = Frag::dtype_frag_t<float>(0);
++        acc_g[t][1] = Frag::dtype_frag_t<float>(0);
++        acc_u[t][0] = Frag::dtype_frag_t<float>(0);
++        acc_u[t][1] = Frag::dtype_frag_t<float>(0);
++    }
++
++    for (int g = sg; g < GROUPS; g += S) {
++        const int at = (g >> 2) * TILE_N * 4 + (g & 3);
++        const ulong g_off = ulong(g) * TILE_N * 32;
++        uint2 wvg[2][2], wvu[2][2];
++        float s_g[2][2], b_g[2][2], s_u[2][2], b_u[2][2];
++        OMLX_NAX_UNROLL
++        for (int f = 0; f < 2; ++f) {
++            OMLX_NAX_UNROLL
++            for (int i = 0; i < 2; ++i) {
++                wvg[f][i] = *(const device uint2*)(wg_row[f][i] + g_off);
++                s_g[f][i] = float(sg_row[f][i][at]);
++                b_g[f][i] = float(bg_row[f][i][at]);
++                wvu[f][i] = *(const device uint2*)(wu_row[f][i] + g_off);
++                s_u[f][i] = float(su_row[f][i][at]);
++                b_u[f][i] = float(bu_row[f][i][at]);
++            }
++        }
++        OMLX_NAX_UNROLL
++        for (int j = 0; j < 4; ++j) {
++            Frag::dtype_frag_t<T> A[RF];
++            OMLX_NAX_UNROLL
++            for (int t = 0; t < RF; ++t) {
++                OMLX_NAX_UNROLL
++                for (int i = 0; i < 2; ++i) {
++                    const vec<T, 4> xv = *(const device vec<T, 4>*)(xrow[t][i] + 64 * g + 4 * j);
++                    OMLX_NAX_UNROLL
++                    for (int c = 0; c < 4; ++c) {
++                        A[t][4 * i + c] = xv[c];
++                    }
++                }
++            }
++            {
++                Frag::dtype_frag_t<T> Bg[2];
++                OMLX_NAX_UNROLL
++                for (int f = 0; f < 2; ++f) {
++                    OMLX_NAX_UNROLL
++                    for (int i = 0; i < 2; ++i) {
++                        const uint word = (j < 2) ? wvg[f][i].x : wvg[f][i].y;
++                        const int base_sh = (j & 1) * 16;
++                        OMLX_NAX_UNROLL
++                        for (int c = 0; c < 4; ++c) {
++                            const float q = float((word >> (base_sh + 4 * c)) & MASK);
++                            Bg[f][4 * i + c] = static_cast<T>(fma(s_g[f][i], q, b_g[f][i]));
++                        }
++                    }
++                }
++                OMLX_NAX_UNROLL
++                for (int t = 0; t < RF; ++t) {
++                    Frag::mma(acc_g[t][0], acc_g[t][1], A[t], metal::false_type{}, Bg[0], Bg[1], metal::true_type{});
++                }
++            }
++            {
++                Frag::dtype_frag_t<T> Bu[2];
++                OMLX_NAX_UNROLL
++                for (int f = 0; f < 2; ++f) {
++                    OMLX_NAX_UNROLL
++                    for (int i = 0; i < 2; ++i) {
++                        const uint word = (j < 2) ? wvu[f][i].x : wvu[f][i].y;
++                        const int base_sh = (j & 1) * 16;
++                        OMLX_NAX_UNROLL
++                        for (int c = 0; c < 4; ++c) {
++                            const float q = float((word >> (base_sh + 4 * c)) & MASK);
++                            Bu[f][4 * i + c] = static_cast<T>(fma(s_u[f][i], q, b_u[f][i]));
++                        }
++                    }
++                }
++                OMLX_NAX_UNROLL
++                for (int t = 0; t < RF; ++t) {
++                    Frag::mma(acc_u[t][0], acc_u[t][1], A[t], metal::false_type{}, Bu[0], Bu[1], metal::true_type{});
++                }
++            }
++        }
++    }
++
++    threadgroup float red[(S > 1 ? S - 1 : 1) * 2 * 8 * 32];
++    OMLX_NAX_UNROLL
++    for (int t = 0; t < RF; ++t) {
++        if (S > 1) {
++            if (sg > 0) {
++                OMLX_NAX_UNROLL
++                for (int f = 0; f < 2; ++f)
++                    OMLX_NAX_UNROLL
++                    for (int e = 0; e < 8; ++e)
++                        red[(((sg - 1) * 2 + f) * 8 + e) * 32 + lane] = acc_g[t][f][e];
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (sg == 0) {
++                for (int o = 0; o < S - 1; ++o)
++                    OMLX_NAX_UNROLL
++                    for (int f = 0; f < 2; ++f)
++                        OMLX_NAX_UNROLL
++                        for (int e = 0; e < 8; ++e)
++                            acc_g[t][f][e] += red[((o * 2 + f) * 8 + e) * 32 + lane];
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++
++            if (sg > 0) {
++                OMLX_NAX_UNROLL
++                for (int f = 0; f < 2; ++f)
++                    OMLX_NAX_UNROLL
++                    for (int e = 0; e < 8; ++e)
++                        red[(((sg - 1) * 2 + f) * 8 + e) * 32 + lane] = acc_u[t][f][e];
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (sg == 0) {
++                for (int o = 0; o < S - 1; ++o)
++                    OMLX_NAX_UNROLL
++                    for (int f = 0; f < 2; ++f)
++                        OMLX_NAX_UNROLL
++                        for (int e = 0; e < 8; ++e)
++                            acc_u[t][f][e] += red[((o * 2 + f) * 8 + e) * 32 + lane];
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++        if (sg == 0) {
++            OMLX_NAX_UNROLL
++            for (int i = 0; i < 2; ++i) {
++                const int r = 16 * t + fm + 8 * i;
++                if (r < M) {
++                    device T* yp = y + ulong(r) * N_HALF + n0 + fn;
++                    OMLX_NAX_UNROLL
++                    for (int f = 0; f < 2; ++f) {
++                        OMLX_NAX_UNROLL
++                        for (int c = 0; c < 4; ++c) {
++                            const float gv = float(static_cast<T>(acc_g[t][f][4 * i + c]));
++                            const float uv = float(static_cast<T>(acc_u[t][f][4 * i + c]));
++                            const float sv = (gv / (1.0f + metal::exp(-gv))) * uv;
++                            yp[16 * f + c] = static_cast<T>(sv);
++                        }
++                    }
++                }
++            }
++        }
++    }
++"""
++
++
++@functools.cache
++def _swiglu_kernel():
++    return mx.fast.metal_kernel(
++        name="omlx_nax_skinny_swiglu",
++        input_names=["x", "w", "sc", "bi"],
++        output_names=["y"],
++        header=NAX_TILE_HEADER,
++        source=_SWIGLU_SOURCE,
++    )
++
++
++def skinny_swiglu(
++    x2: mx.array,
++    w: mx.array,
++    scales: mx.array,
++    biases: mx.array,
++    K: int,
++    N_half: int,
++    *,
++    tile_n: int = 128,
++) -> mx.array:
++    """Fused ``silu(x @ W_gate^T) * (x @ W_up^T)`` for packed 4-bit gs=64 store."""
++    M = int(x2.shape[0])
++    s = split(N_half * 2)
++    (y,) = _swiglu_kernel()(
++        inputs=[mx.contiguous(x2), w, scales, biases],
++        template=[
++            ("T", x2.dtype),
++            ("K", K),
++            ("N_HALF", N_half),
++            ("TILE_N", tile_n),
++            ("RF", -(-M // 16)),
++            ("S", s),
++        ],
++        grid=(32 * s * (N_half // 32), 1, 1),
++        threadgroup=(32 * s, 1, 1),
++        output_shapes=[(M, N_half)],
++        output_dtypes=[x2.dtype],
++    )
++    return y
++
++
+ # Core count assumed when it cannot be read (M5 Max). It changes speed, not results.
+ FALLBACK_GPU_CORES = 32
+ 
+@@ -251,13 +488,19 @@
+ @functools.cache
+ def split(N: int) -> int:
+     """Simdgroups splitting K: the largest power of two up to 8 that keeps 32-column
+-    threadgroups x split within the per-core budget. At least 2, since one is slower on
+-    wide outputs, and at least 4 for vocabulary-size outputs, which exceed the budget.
++    threadgroups x split within the per-core budget. On compact NAX GPUs (<=16 cores,
++    e.g. base M5/M6), S=8 hides DRAM latency better on hidden-width projections
++    (N >= 4096) than S=2 or S=4.
+     """
+-    budget = _SIMDGROUPS_PER_CORE * gpu_cores()
++    cores = gpu_cores()
++    budget = _SIMDGROUPS_PER_CORE * cores
+     s = 2
+     while s < 8 and (N // 32) * s * 2 <= budget:
+         s *= 2
++    if cores <= 16 and N >= 100000:
++        return 2
++    if cores <= 16 and N >= 4096:
++        s = max(s, 8)
+     return max(s, 4) if N >= _WIDE_N else s
+ 
+ 
+--- a/patches/qwen35_packed_linear.py
++++ b/patches/qwen35_packed_linear.py
+@@ -505,10 +505,17 @@
+     ``_tile0`` is the first tile of this projection inside the store.
+     """
+ 
+-    def __init__(self, store: _PackedStore, tile0: int, output_dims: int):
++    def __init__(
++        self,
++        store: _PackedStore,
++        tile0: int,
++        output_dims: int,
++        valid_output_dims: int | None = None,
++    ):
+         super().__init__()
+         self.input_dims = store.K
+         self.output_dims = output_dims
++        self._valid_output_dims = valid_output_dims
+         self.bits = 4
+         self.group_size = 64
+         self._store = store
+@@ -536,7 +543,12 @@
+             self.input_dims,
+             self.output_dims,
+         )
+-        return y.reshape(*x.shape[:-1], self.output_dims).astype(dtype)
++        if self._valid_output_dims is not None:
++            y = y[..., : self._valid_output_dims]
++            out_n = self._valid_output_dims
++        else:
++            out_n = self.output_dims
++        return y.reshape(*x.shape[:-1], out_n).astype(dtype)
+ 
+     def quantized_rows(self, ids: mx.array):
+         """``QuantizedLinear`` weight, scales and biases of output rows ``ids``."""
+@@ -562,6 +574,41 @@
+             scales.reshape(n, groups),
+             biases.reshape(n, groups),
+         )
++
++
++def project_swiglu(gate: Any, up: Any, x: mx.array):
++    """Fused ``silu(gate(x)) * up(x)`` via NAX when M in [MIN_ROWS, MAX_ROWS], else None."""
++    if not (isinstance(gate, PackedLinear) and isinstance(up, PackedLinear)):
++        return None
++    store = gate._store
++    n_half = gate.output_dims
++    if (
++        up._store is not store
++        or up.output_dims != n_half
++        or n_half <= 0
++        or n_half % TILE_N != 0
++        or up._tile0 != gate._tile0 + n_half // TILE_N
++    ):
++        return None
++    x2 = x.reshape(-1, store.K).astype(mx.bfloat16)
++    M = int(x2.shape[0])
++    from ..custom_kernels import nax_skinny_qmm
++
++    if not (nax_skinny_qmm.MIN_ROWS <= M <= nax_skinny_qmm.MAX_ROWS):
++        return None
++    first = gate._tile0
++    tiles = (2 * n_half) // TILE_N
++    groups = store.K // 64
++    codes = groups * TILE_N * 32
++    affine = groups * TILE_N
++    if first == 0 and 2 * n_half == store.N:
++        w, sc, bi = store.w, store.sc, store.bi
++    else:
++        w = store.w[first * codes : (first + tiles) * codes]
++        sc = store.sc[first * affine : (first + tiles) * affine]
++        bi = store.bi[first * affine : (first + tiles) * affine]
++    y = nax_skinny_qmm.skinny_swiglu(x2, w, sc, bi, store.K, n_half, tile_n=TILE_N)
++    return y.reshape(*x.shape[:-1], n_half).astype(x.dtype)
+ 
+ 
+ def project(linears, x: mx.array):
+@@ -599,6 +646,59 @@
+     return tuple(outputs)
+ 
+ 
++def eligible_padded_head(linear: Any) -> bool:
++    return (
++        type(linear) is nn.QuantizedLinear
++        and getattr(linear, "mode", "affine") == "affine"
++        and int(linear.bits) == 4
++        and int(linear.group_size) == 64
++        and "bias" not in linear
++        and linear.get("biases") is not None
++        and linear.scales.dtype == mx.bfloat16
++        and int(linear.weight.shape[0]) > 0
++        and int(linear.weight.shape[0]) % TILE_N != 0
++        and int(linear.weight.shape[1]) * 8 % 256 == 0
++    )
++
++
++def pack_arrays_padded(
++    weight: mx.array, scales: mx.array, biases: mx.array
++) -> PackedLinear:
++    """Pack raw 4-bit gs=64 weight/scales/biases, padding output rows to TILE_N."""
++    valid_n = int(weight.shape[0])
++    pad = (-valid_n) % TILE_N
++    if pad:
++        weight = mx.concatenate(
++            [weight, mx.zeros((pad, weight.shape[1]), dtype=weight.dtype)], axis=0
++        )
++        scales = mx.concatenate(
++            [scales, mx.zeros((pad, scales.shape[1]), dtype=scales.dtype)], axis=0
++        )
++        biases = mx.concatenate(
++            [biases, mx.zeros((pad, biases.shape[1]), dtype=biases.dtype)], axis=0
++        )
++    K = int(weight.shape[1]) * 8
++    n = valid_n + pad
++    groups = K // 64
++    tiles = n // TILE_N
++    codes = weight.view(mx.uint8).reshape(tiles, TILE_N, groups, 32)
++
++    def affine(a):
++        a = a.reshape(tiles, TILE_N, groups // 4, 4).transpose(0, 2, 1, 3)
++        return mx.contiguous(a).reshape(-1)
++
++    store = _PackedStore()
++    store.K = K
++    store.N = n
++    store.w = mx.contiguous(codes.transpose(0, 2, 1, 3)).reshape(-1)
++    store.sc = affine(scales)
++    store.bi = affine(biases)
++    mx.eval(store.w, store.sc, store.bi)
++    pl = PackedLinear(store, 0, n, valid_output_dims=valid_n if pad else None)
++    mx.eval(pl.packed_weight, pl.packed_scales, pl.packed_biases)
++    return pl
++
++
+ def eligible(linear: Any) -> bool:
+     return (
+         type(linear) is nn.QuantizedLinear
+@@ -649,7 +749,7 @@
+ _LAYER_GROUPS = (
+     ("linear_attn", ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")),
+     ("linear_attn", ("out_proj",)),
+-    ("self_attn", ("q_proj", "k_proj", "v_proj")),
++    ("self_attn", ("q_proj", "k_proj", "v_proj", "gate_proj")),
+     ("self_attn", ("o_proj",)),
+     ("mlp", ("gate_proj", "up_proj")),
+     ("mlp", ("down_proj",)),
+@@ -723,6 +823,10 @@
+         language.lm_head = _pack([head])[0]
+         count += 1
+         _sync_and_clear_cache()
++    elif eligible_padded_head(head):
++        language.lm_head = pack_arrays_padded(head.weight, head.scales, head.biases)
++        count += 1
++        _sync_and_clear_cache()
+     if count:
+         start = time.perf_counter()
+         warmup(model)
+@@ -760,13 +864,37 @@
+         for rows in _WARM_ROWS:
+             x = mx.zeros((rows, K), dtype=mx.bfloat16)
+             mx.eval(packed_matmul(x, *arrays, K, N))
++    # Also warm fused SwiGLU NAX kernel for 2-projection gate+up stores
++    from ..custom_kernels import nax_skinny_qmm
++
++    swiglu_shapes: dict = {}
++    for _, module in model.named_modules():
++        g = getattr(module, "gate_proj", None)
++        u = getattr(module, "up_proj", None)
++        if (
++            isinstance(g, PackedLinear)
++            and isinstance(u, PackedLinear)
++            and g._store is u._store
++            and g.output_dims == u.output_dims
++            and g.output_dims > 0
++            and g.output_dims % TILE_N == 0
++            and g._tile0 == 0
++            and 2 * g.output_dims == g._store.N
++            and u._tile0 == g._tile0 + g.output_dims // TILE_N
++        ):
++            st = g._store
++            swiglu_shapes.setdefault((st.K, g.output_dims), (st.w, st.sc, st.bi))
++    for (K, n_half), arrays in swiglu_shapes.items():
++        for rows in (9, 17, 33):
++            x = mx.zeros((rows, K), dtype=mx.bfloat16)
++            mx.eval(nax_skinny_qmm.skinny_swiglu(x, *arrays, K, n_half, tile_n=TILE_N))
+ 
+ 
+ def enabled(model: Any) -> bool:
+     """Dense Qwen3.5-family text model on a GPU with the NAX tensor unit."""
+     language = getattr(model, "language_model", model)
+     module = type(language).__module__ or ""
+-    if not ("qwen3_5" in module or "qwen35" in module) or "moe" in module:
++    if not ("qwen3_5" in module or "qwen35" in module or "muse_glimmer" in module) or "moe" in module:
+         return False
+     try:
+         from omlx.custom_kernels.nax import is_nax_available

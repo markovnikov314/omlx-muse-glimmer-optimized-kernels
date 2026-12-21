@@ -1,0 +1,359 @@
+{
+  "hardware": {
+    "machine": "Apple M6 Mac mini",
+    "gpu_cores": 12,
+    "metal": "Metal 4 (NAX)",
+    "dram_bandwidth_gbps": 145.1,
+    "ram_gb": 32,
+    "wired_limit_mb": 28672
+  },
+  "models": {
+    "target": "Muse-Glimmer-1.5-30B-QAD-INT4-MLX-4bit",
+    "drafter": "Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit",
+    "omlx_version": "0.8.7"
+  },
+  "public_benchmarks": {
+    "stock_omlx_087": {
+      "humaneval": {
+        "count": 20,
+        "total_tokens": 17204,
+        "total_wall_s": 623.56,
+        "mean_decode_tps": 38.26,
+        "weighted_decode_tps": 33.12,
+        "tau_tok_per_cyc": 4.85,
+        "ms_per_cyc": 146.28,
+        "passed": 17,
+        "pass_at_1": 85.0
+      },
+      "gsm8k": {
+        "count": 20,
+        "total_tokens": 14160,
+        "total_wall_s": 502.42,
+        "mean_decode_tps": 36.74,
+        "weighted_decode_tps": 34.11,
+        "tau_tok_per_cyc": 5.01,
+        "ms_per_cyc": 146.85,
+        "correct": 18,
+        "accuracy": 90.0
+      },
+      "mt_bench": {
+        "summary": {
+          "count": 24,
+          "total_tokens": 12183,
+          "total_wall_s": 602.01,
+          "mean_decode_tps": 27.22,
+          "weighted_decode_tps": 23.85,
+          "tau_tok_per_cyc": 3.54,
+          "ms_per_cyc": 148.47
+        },
+        "per_category": {
+          "coding": {
+            "count": 3,
+            "total_tokens": 1536,
+            "total_wall_s": 74.58,
+            "mean_decode_tps": 24.91,
+            "weighted_decode_tps": 24.74,
+            "tau_tok_per_cyc": 3.41,
+            "ms_per_cyc": 137.98
+          },
+          "extraction": {
+            "count": 3,
+            "total_tokens": 1431,
+            "total_wall_s": 41.45,
+            "mean_decode_tps": 44.52,
+            "weighted_decode_tps": 44.03,
+            "tau_tok_per_cyc": 6.66,
+            "ms_per_cyc": 151.27
+          },
+          "humanities": {
+            "count": 3,
+            "total_tokens": 1536,
+            "total_wall_s": 104.6,
+            "mean_decode_tps": 17.09,
+            "weighted_decode_tps": 16.57,
+            "tau_tok_per_cyc": 2.62,
+            "ms_per_cyc": 157.89
+          },
+          "math": {
+            "count": 3,
+            "total_tokens": 1536,
+            "total_wall_s": 49.75,
+            "mean_decode_tps": 38.87,
+            "weighted_decode_tps": 37.94,
+            "tau_tok_per_cyc": 5.8,
+            "ms_per_cyc": 152.76
+          },
+          "reasoning": {
+            "count": 3,
+            "total_tokens": 1536,
+            "total_wall_s": 62.8,
+            "mean_decode_tps": 29.64,
+            "weighted_decode_tps": 29.71,
+            "tau_tok_per_cyc": 4.27,
+            "ms_per_cyc": 143.63
+          },
+          "roleplay": {
+            "count": 3,
+            "total_tokens": 1536,
+            "total_wall_s": 91.86,
+            "mean_decode_tps": 20.23,
+            "weighted_decode_tps": 19.34,
+            "tau_tok_per_cyc": 2.69,
+            "ms_per_cyc": 139.07
+          },
+          "stem": {
+            "count": 3,
+            "total_tokens": 1536,
+            "total_wall_s": 92.58,
+            "mean_decode_tps": 19.41,
+            "weighted_decode_tps": 19.22,
+            "tau_tok_per_cyc": 3.13,
+            "ms_per_cyc": 162.75
+          },
+          "writing": {
+            "count": 3,
+            "total_tokens": 1536,
+            "total_wall_s": 84.38,
+            "mean_decode_tps": 23.08,
+            "weighted_decode_tps": 21.31,
+            "tau_tok_per_cyc": 3.06,
+            "ms_per_cyc": 143.55
+          }
+        }
+      }
+    },
+    "optimized_affine8_tier3": {
+      "humaneval": {
+        "count": 20,
+        "total_tokens": 17604,
+        "total_wall_s": 432.52,
+        "mean_decode_tps": 52.26,
+        "weighted_decode_tps": 43.87,
+        "tau_tok_per_cyc": 5.98,
+        "ms_per_cyc": 136.33,
+        "passed": 16,
+        "pass_at_1": 80.0
+      },
+      "gsm8k": {
+        "count": 20,
+        "total_tokens": 13986,
+        "total_wall_s": 340.72,
+        "mean_decode_tps": 49.66,
+        "weighted_decode_tps": 44.93,
+        "tau_tok_per_cyc": 6.12,
+        "ms_per_cyc": 136.1,
+        "correct": 18,
+        "accuracy": 90.0
+      },
+      "mt_bench": {
+        "summary": {
+          "count": 24,
+          "total_tokens": 12236,
+          "total_wall_s": 423.95,
+          "mean_decode_tps": 35.45,
+          "weighted_decode_tps": 31.06,
+          "tau_tok_per_cyc": 4.22,
+          "ms_per_cyc": 135.93
+        },
+        "per_category": {
+          "coding": {
+            "count": 3,
+            "total_tokens": 1536,
+            "total_wall_s": 51.64,
+            "mean_decode_tps": 32.47,
+            "weighted_decode_tps": 31.9,
+            "tau_tok_per_cyc": 4.3,
+            "ms_per_cyc": 134.86
+          },
+          "extraction": {
+            "count": 3,
+            "total_tokens": 1484,
+            "total_wall_s": 30.5,
+            "mean_decode_tps": 57.79,
+            "weighted_decode_tps": 57.19,
+            "tau_tok_per_cyc": 7.69,
+            "ms_per_cyc": 134.53
+          },
+          "humanities": {
+            "count": 3,
+            "total_tokens": 1536,
+            "total_wall_s": 75.59,
+            "mean_decode_tps": 21.42,
+            "weighted_decode_tps": 21.31,
+            "tau_tok_per_cyc": 2.9,
+            "ms_per_cyc": 136.23
+          },
+          "math": {
+            "count": 3,
+            "total_tokens": 1536,
+            "total_wall_s": 34.96,
+            "mean_decode_tps": 49.6,
+            "weighted_decode_tps": 49.17,
+            "tau_tok_per_cyc": 6.71,
+            "ms_per_cyc": 136.41
+          },
+          "reasoning": {
+            "count": 3,
+            "total_tokens": 1536,
+            "total_wall_s": 44.82,
+            "mean_decode_tps": 37.37,
+            "weighted_decode_tps": 37.35,
+            "tau_tok_per_cyc": 5.09,
+            "ms_per_cyc": 136.17
+          },
+          "roleplay": {
+            "count": 3,
+            "total_tokens": 1536,
+            "total_wall_s": 62.35,
+            "mean_decode_tps": 27.58,
+            "weighted_decode_tps": 26.18,
+            "tau_tok_per_cyc": 3.56,
+            "ms_per_cyc": 136.15
+          },
+          "stem": {
+            "count": 3,
+            "total_tokens": 1536,
+            "total_wall_s": 68.19,
+            "mean_decode_tps": 24.07,
+            "weighted_decode_tps": 23.82,
+            "tau_tok_per_cyc": 3.25,
+            "ms_per_cyc": 136.33
+          },
+          "writing": {
+            "count": 3,
+            "total_tokens": 1536,
+            "total_wall_s": 55.9,
+            "mean_decode_tps": 33.34,
+            "weighted_decode_tps": 29.41,
+            "tau_tok_per_cyc": 4.0,
+            "ms_per_cyc": 136.02
+          }
+        }
+      }
+    }
+  },
+  "tier_ablation_mean_tps": {
+    "0_baseline_s8_adaptive": 28.87,
+    "1_tier1_wide_thresh_2": 29.98,
+    "2_tier2_swiglu_rms": 31.02,
+    "3_tier2a_pack_lmhead": 32.07,
+    "4a_tier2d_vocab_98k": 31.18,
+    "4b_tier2d_vocab_64k": 29.27,
+    "5_tier3_tree_verify": 33.77,
+    "5b_tier3_tree_opt": 35.45
+  },
+  "sdpa_256k_13layers_ms": {
+    "bf16_causal": 258.2,
+    "bf16_bool_tree_mask": 414.3,
+    "bf16_additive_tree_mask": 306.5,
+    "affine8_causal": 173.9,
+    "affine8_bool_tree_mask": 187.2
+  },
+  "coding_agent_long_ctx_mean_tps": {
+    "base_bf16_1d": 39.24,
+    "bf16_tier3_add": 50.46,
+    "affine8_1d": 36.97,
+    "affine8_tier3": 50.19,
+    "affine8_tier3_at_40k_tokens": 62.4
+  },
+  "isolated_memory_and_attribution_7prompts": {
+    "1_stock_omlx_bf16": {
+      "affine8": false,
+      "post_load_active_mb": 18860.1,
+      "steady_state_active_mb": 18891.1,
+      "peak_run_mb": 20314.1,
+      "summary": {
+        "mean_tps": 34.61,
+        "short6_mean_tps": 36.48,
+        "long4k_tps": 23.39,
+        "weighted_tps": 35.21,
+        "tau": 5.74,
+        "ms_per_cyc": 163.06
+      }
+    },
+    "2_model_drafter_only_bf16": {
+      "affine8": false,
+      "post_load_active_mb": 18860.1,
+      "steady_state_active_mb": 18891.5,
+      "peak_run_mb": 19956.5,
+      "summary": {
+        "mean_tps": 34.59,
+        "short6_mean_tps": 36.59,
+        "long4k_tps": 22.64,
+        "weighted_tps": 37.41,
+        "tau": 5.55,
+        "ms_per_cyc": 148.44
+      }
+    },
+    "3_model_drafter_packed_stockS_bf16": {
+      "affine8": false,
+      "post_load_active_mb": 18864.4,
+      "steady_state_active_mb": 19399.5,
+      "peak_run_mb": 21966.2,
+      "summary": {
+        "mean_tps": 46.08,
+        "short6_mean_tps": 49.08,
+        "long4k_tps": 28.09,
+        "weighted_tps": 46.51,
+        "tau": 6.05,
+        "ms_per_cyc": 130.08
+      }
+    },
+    "4_full_stack_bf16": {
+      "affine8": false,
+      "post_load_active_mb": 18864.4,
+      "steady_state_active_mb": 19399.7,
+      "peak_run_mb": 21966.5,
+      "summary": {
+        "mean_tps": 53.0,
+        "short6_mean_tps": 56.55,
+        "long4k_tps": 31.75,
+        "weighted_tps": 50.93,
+        "tau": 6.87,
+        "ms_per_cyc": 134.81
+      }
+    },
+    "5_full_stack_affine8": {
+      "affine8": true,
+      "post_load_active_mb": 18864.4,
+      "steady_state_active_mb": 19399.2,
+      "peak_run_mb": 21653.5,
+      "summary": {
+        "mean_tps": 52.82,
+        "short6_mean_tps": 56.26,
+        "long4k_tps": 32.17,
+        "weighted_tps": 49.35,
+        "tau": 6.75,
+        "ms_per_cyc": 136.78
+      }
+    }
+  },
+  "multimodal_vlm_verification_affine8": {
+    "single_image_ocr_shapes": {
+      "prompt_tokens": 586,
+      "cold_tps": 47.01,
+      "full_tps": 44.13,
+      "tau_cold": 6.48,
+      "ms_per_cyc_cold": 130.5,
+      "exact_match": true
+    },
+    "multi_turn_image_cached": {
+      "prompt_tokens": 649,
+      "cached_tokens": 584,
+      "cold_tps": 50.2,
+      "full_tps": 43.51,
+      "tau_cold": 6.74,
+      "ms_per_cyc_cold": 130.6,
+      "exact_match": true
+    },
+    "dual_image_cross_reasoning": {
+      "prompt_tokens": 906,
+      "cold_tps": 43.27,
+      "full_tps": 39.7,
+      "tau_cold": 5.82,
+      "ms_per_cyc_cold": 131.5,
+      "exact_match": true
+    },
+    "server_log_errors": 0
+  }
+}

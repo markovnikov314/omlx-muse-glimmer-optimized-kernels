@@ -2,9 +2,9 @@
 
 Experimental Metal 4 NAX kernel and speculative decoding patches for running **Muse Glimmer 1.5 30B + DFlash2** on Apple Silicon via [oMLX](https://github.com/jundot/omlx) `0.8.7`.
 
-This experiment explores three layers of decode optimization — compact-GPU NAX split-K & fused SwiGLU kernels, Muse Glimmer / DFlash2 operator fusion (including packed drafter `Q + concat(KV)` fusion and bounded per-segment `DraftVocabulary`), and filtration-safe zero-bubble GPU speculative tree verification. On a **12-core Apple M6 (32 GB)** using **identical BF16 KV cache on both sides**, the full stack yields **`+32.7%` faster mean decode** (`33.65 → 44.64 t/s`), **`+33.3%` decode-weighted throughput** (`30.04 → 40.04 t/s`), and **`1.51x` end-to-end wall throughput** (`25.20 → 37.96 t/s`; `28.80 → 19.90 min`) across the 64-turn HumanEval / GSM8K / MT-Bench suite, and up to **`+55%`** on a 7-prompt coding/math suite (`34.61 → 53.59 t/s`).
+This experiment explores three layers of decode and prefill optimization — compact-GPU NAX split-K & fused SwiGLU kernels, Muse Glimmer / DFlash2 operator fusion plus zero-copy `W4A8` (`oQ A8`) & 512-token chunked prefill, and filtration-safe zero-bubble GPU speculative tree verification. On a **12-core Apple M6 (32 GB)** using **identical BF16 KV cache on both sides**, the full stack yields **`+32.7%` faster mean decode** (`33.65 → 44.64 t/s`), **`+33.3%` decode-weighted throughput** (`30.04 → 40.04 t/s`), and **`1.51x` end-to-end wall throughput** (`25.20 → 37.96 t/s`; `28.80 → 19.90 min`) across the 64-turn HumanEval / GSM8K / MT-Bench suite, up to **`+55%`** decode on a 7-prompt coding/math suite (`34.61 → 53.59 t/s`), and **`2.42x–2.82x` faster 4K–16K prefill** (`163 → 410–470 t/s` with **`-0.52 to -1.83 GB` lower peak GPU RAM** and `+0.0 MB` resident RAM).
 
-> **Status & Scope:** Experimental 9-file patch set (`+1,900 / -127` lines) pinned to **oMLX `0.8.7`**. Works with standard **BF16 KV cache** as well as quantized **8-bit `Affine8` / 4-bit `Affine4` KV caches** (auto-detected per layer at runtime). **Only tested on an Apple M6 Mac mini (12-core Metal 4 GPU, 145.1 GB/s, 32 GB RAM)** running `Muse-Glimmer-1.5-30B-QAD-INT4-MLX-4bit` + `Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit` with cold prefix caches.
+> **Status & Scope:** Experimental 9-file patch set (`+2,033 / -129` lines) pinned to **oMLX `0.8.7`**. Works with standard **BF16 KV cache** as well as quantized **8-bit `Affine8` / 4-bit `Affine4` KV caches** (auto-detected per layer at runtime). **Only tested on an Apple M6 Mac mini (12-core Metal 4 GPU, 145.1 GB/s, 32 GB RAM)** running `Muse-Glimmer-1.5-30B-QAD-INT4-MLX-4bit` + `Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit` with cold prefix caches.
 
 ---
 
@@ -15,9 +15,9 @@ Each layer can be applied independently or cumulatively using `apply.py` (with s
 | Option | Included Changes | Command | Measured Speedup (M6 12-core) | Steady / Peak GPU Delta vs. Stock BF16 |
 | :--- | :--- | :--- | :---: | :---: |
 | **Patch 1 — Core NAX & Fused SwiGLU** | `nax_skinny_qmm.py`, `qwen35_packed_linear.py`: `S=8` split-K for hidden projections (`N ≥ 4096`) and `S=2` for vocab heads (`N ≥ 100k`) on `≤16`-core NAX GPUs (`>16`-core GPUs keep stock `split(N)`); fused Metal 4 NAX `skinny_swiglu` kernel; tile-128 weight packing enabled for `muse_glimmer`; padded `PackedLinear` for non-128-multiple `lm_head` (`202,048 → 202,112`) and single-pass `omlx_qwen35_gather_pack` Metal kernel. | `python3 apply.py --stage 1` | ~`+15–22%` | **`+4.3 MB`** steady *(load peak `-131 MB`)* |
-| **Patch 1 + 2 — + Model & Drafter Fusion** | Patch 1 **+** `language.py`, `variants.py`, `depth.py`, `vocabulary.py`: three fused FP32-exact Metal `CenteredRMSNorm` kernels (`mg_crms_single`, `mg_crms_prep`, `mg_crms_res`), fused `Q/K/V/Gate` & `SwiGLU` dispatch for target and DFlash2 drafter (including packed `q(x) + kv(concat([ctx, x]))` single-read KV projection), bounded per-segment packed `DraftVocabulary` (keeping target output width vs. valid proposal IDs distinct, zero-copy aligned views, 32-entry LRU), adaptive wide-block threshold `4 → 2`. Keeps stock 1D verify (`batch_generator.py` untouched). *(Note: most of Stage 2's speedup relies on Patch 1 packing — see Section 2.)* | `python3 apply.py --stage 2` | **`+30%` to `+40%`** | **`+4.8 MB`** steady / **`+1.15 GB`** peak @ 4K |
+| **Patch 1 + 2 — + Model, Drafter & `W4A8` Prefill** | Patch 1 **+** `language.py`, `variants.py`, `depth.py`, `vocabulary.py`: three fused FP32-exact Metal `CenteredRMSNorm` kernels (`mg_crms_single`, `mg_crms_prep`, `mg_crms_res`), fused `Q/K/V/Gate` & `SwiGLU` dispatch for target and DFlash2 drafter (including packed `q(x) + kv(concat([ctx, x]))` single-read KV projection), **zero-copy `oQ A8` (`W4A8`, `v806`) + `512`-token chunked `MLP`/`Attention` prefill** over `PackedLinear` (with `OMLX_A8_PREFILL=0` BF16-chunked runtime toggle), bounded per-segment packed `DraftVocabulary` (keeping target output width vs. valid proposal IDs distinct, zero-copy aligned views, 32-entry LRU), adaptive wide-block threshold `4 → 2`. Keeps stock 1D verify (`batch_generator.py` untouched). *(Note: most of Stage 2's decode speedup relies on Patch 1 packing — see Section 2.)* | `python3 apply.py --stage 2` | **`+30–40%`** decode / **`2.4–2.8x`** prefill | **`+4.8 MB`** steady / **`-0.52 to -1.83 GB`** prefill peak vs. pre-opt |
 | **Patch 3 Only — Standalone GPU Speculative Tree** | `kernels.py`, `selection.py`, `batch_generator.py`, `language.py` tree hooks only (`0` core NAX/packer edits): 5 µs GPU Metal tree builder (`omlx_build_spec_tree` for greedy / filtration-safe `omlx_build_spec_tree_stochastic` for sampled), BF16-normalized greedy parity, lean 1-row dense stochastic verifier (`5.85x` faster dense path), capacity-checked `L+1` overlapped `predraft`, non-aliasing `kv_sink` compaction, fast 256K tree attention masks (BF16 additive & quantized bool), `OMLX_TREE_MIN_CHAIN` bounds check. | `python3 apply.py --tree-only` | ~`+15–20%` | **`+0.2 MB`** steady |
-| **All Patches (1 + 2 + 3) — Full Stack** | Combines all 9 modified files (`+1,900 / -127` lines). Tree verification can also be disabled at runtime via `OMLX_TREE_VERIFY=0`. | `python3 apply.py` *(or `--stage 3`)* | **`+33%` mean / `1.51x` wall** *(64-turn BF16)* / **`+55%`** *(7-prompt BF16)* | **`+5.0 MB`** steady / **`+1.15 GB`** BF16 (`+0.84 GB` `Affine8`) peak @ 4K |
+| **All Patches (1 + 2 + 3) — Full Stack** | Combines all 9 modified files (`+2,033 / -129` lines). Tree verification (`OMLX_TREE_VERIFY=0`) and `W4A8` prefill (`OMLX_A8_PREFILL=0`, keeping 512-chunk BF16) can each be disabled at runtime. | `python3 apply.py` *(or `--stage 3`)* | **`+33–55%`** decode / **`2.4–2.8x`** prefill | **`+5.0 MB`** steady / **`-0.52 to -1.83 GB`** prefill peak vs. pre-opt |
 
 ### Hardware & Compatibility Notes
 - **Apple M6 (12-core NAX, 32 GB) — Benchmarked:** All numbers below were measured on this machine. Uses all optimizations including compact-GPU `S=8` / `S=2` split-K tuning.
@@ -125,7 +125,7 @@ Measured via `mx.get_active_memory()` and `mx.get_peak_memory()` across 5 isolat
 
 **Memory & attribution notes:**
 - **Steady active GPU overhead is `+4.4–5.0 MB` over stock:** Stock oMLX 0.8.7 already caches the `~504 MB` Latin `DraftVocabulary` segment once per segment (`18,355 MB` raw weights → `18,891 MB` active). Here, `vocabulary.py` caches packed segments **per segment** (`_packed_segments[index]`, using zero-copy views for 128-aligned ranges and a 32-entry LRU for selection wrappers) via the single-pass Metal `omlx_qwen35_gather_pack` kernel — keeping steady GPU RAM within `5 MB` of stock and load peak at `19,129 MB` (below stock's `19,259 MB`).
-- **4K prefill transient peak climbs `+1.15 GB` (BF16) / `+0.84 GB` (`Affine8`):** Fused `PackedLinear` prefill stores (`QKV+Gate` and `Gate+Up`) allocate larger temporary activation buffers during 4K prefill (`21.46 GB` BF16 / `21.15 GB` `Affine8` vs. `20.31 GB` stock). On a 32 GB Mac with heavy background apps or tight wired-memory limits, leave headroom for that transient spike.
+- **4K–16K prefill peak memory reduced (eliminating the earlier fused-store spike):** Earlier revisions routed large prefill (`M ≥ 128`) through fused BF16 `_packed_project` (`Gate+Up` width `39,936`), causing a `+0.84–1.15 GB` 4K transient peak and a cache-thrashing slowdown at `M = 2048`. Routing `M ≥ 128` through zero-copy `oQ A8` (`v806`) + `512`-token MLP chunking (with `512`-chunked BF16 fallback when `OMLX_A8_PREFILL=0`) cuts 4K–16K prefill peak by **`-518 to -579 MB`** at oMLX's default `prefill_step_size=2048` and by **`-1.78 to -1.83 GB`** at `prefill_step_size=512`, with **`+0.00 MB` steady/leak delta** (see Section 5).
 - **Bounded per-segment multi-script memory:** Each non-zero-copy packed segment rounds up to `TILE_N = 128` rows, so total allocated weight storage across all disjoint segments is bounded by `sum(ceil(seg.rows / 128) * 128)` rows (at most `vocab + 127 × num_packed_segments` — about `1.016×` vocab on Muse Glimmer's 25 segments) plus the 32-entry selection ID LRU. Across 12 consecutive live multilingual and 4-script mixed prompts (Chinese, Russian, Arabic, Greek, Hebrew, Japanese, Korean, Hindi, Thai, and three 4-script mixes) on `Full Stack (Affine8)`, steady active GPU memory grew by **`+78.0 MB` total** (`18,895.5 → 18,973.5 MB`) with **`0.0 MB` peak increase** (`21,149.8 MB` flat throughout).
 - **Packing dependence:** Without Patch 1 weight packing, the `language.py` + drafter edits reduced cycle time (`163.1 → 148.4 ms/c`) and peak RAM (`-358 MB`) on M6, while unweighted 7-prompt mean decode stayed flat (`34.59` vs `34.61 t/s`). Most of Stage 2's speedup comes from pairing model/drafter fusion with Patch 1 packing.
 
@@ -182,17 +182,53 @@ Measured with identical BF16 KV cache and `--no-cache` cold prefix caches across
 
 ---
 
+### 5. `W4A8` (`oQ A8`) + 512-Chunk Prefill, Long-Context Parity (4K–16K) & Memory Reduction
+
+For prefill (`M ≥ 128`, `tree_ctx is None`), `language.py` routes Muse Glimmer's `MLP` (in `512`-token slices, with `<32`-row tails falling back to BF16) and `Attention` projections (`q/k/v/gate` sharing one `StageA` INT8 activation quantization, plus `o_proj`) through oMLX's existing zero-copy `oq_a8_qmm_t(..., variant=806, packed=True)` kernel directly over `PackedLinear`'s existing weights (`+0.0 MB` resident RAM; `M < 128` decode and tree verify remain 100% untouched). Setting `OMLX_A8_PREFILL=0` falls back to `512`-chunked BF16 with bit-exact parity (`cos = 1.0`, `KL = 0.0`).
+
+#### Layer-0 MLP Microbenchmark (`K=6656, N=19968`, M6 12-Core)
+| Sequence Length `M` | `PackedLinear` BF16 GEMM | **`oQ A8` (`v806`, zero-copy)** | Speedup |
+| :--- | ---: | ---: | :---: |
+| `M = 192` | `8.61 ms` | **`5.38 ms`** | **`1.60x`** |
+| `M = 512` | `26.45 ms` | **`15.49 ms`** | **`1.71x`** |
+| `M = 1024` | `63.53 ms` | **`30.81 ms`** | **`2.06x`** |
+| `M = 2048` | `196.27 ms` | **`61.98 ms`** | **`3.17x`** |
+
+#### Full 52-Layer In-Process Prefill, Peak GPU RAM & Word-by-Word Greedy Parity (`temp=0.0`, Text-Only)
+| Context | Pre-Opt BF16 (`step=2048`) | BF16 512-Chunk (`OMLX_A8_PREFILL=0`) | **`oQ A8` + 512-Chunk (`step=2048`)** | **`oQ A8` + 512-Chunk (`step=512`)** | Greedy Parity vs. BF16 (`oQ A8`) |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **Short (`193` tok)** | `270.0 t/s` (`15,512 MB`) | `269.9 t/s` (`15,512 MB`) | **`454.1 t/s`** (`1.68x`, `15,487 MB`) | — | `top1=True`, `cos=0.9985`, `KL=2e-6`, `46`-tok exact prefix |
+| **4K (`4,035` tok)** | `166.5 t/s` (`17,705 MB`) | `237.4 t/s` (`17,464 MB`) | **`403.7 t/s`** (`2.42x`, `17,183 MB`) | **`470.0 t/s`** (`2.82x`, **`15,922 MB`**) | **`80/80` exact identical tokens** (`cos=0.9970`, `KL=9e-6`) |
+| **8K (`8,054` tok)** | `163.4 t/s` (`17,677 MB`) | `237.1 t/s` (`17,430 MB`) | **`411.6 t/s`** (`2.52x`, `17,160 MB`) | **`460.2 t/s`** (`2.82x`, **`15,856 MB`**) | **`80/80` exact identical tokens** (`cos=0.9987`, `KL=8e-6`) |
+| **16K (`16,078` tok)** | `163.4 t/s` (`17,677 MB`) | `231.2 t/s` (`17,430 MB`) | **`407.6 t/s`** (`2.49x`, `17,098 MB`) | **`450.3 t/s`** (`2.76x`, **`15,845 MB`**) | **`80/80` exact identical tokens** (`cos=0.9986`, `KL=3e-6`) |
+
+*Active GPU memory leak check across all 12 runs (`193` → `16K`): `15,078.3 MB → 15,078.3 MB` (**`+0.00 MB` drift**). BF16 512-chunk (`OMLX_A8_PREFILL=0`) matched unchunked BF16 bit-for-bit (`cos=1.0`, `KL=0.0`, `64/64` exact tokens at 4K/8K/16K).*
+
+#### Live `omlx-server` End-to-End Cold Sweep (`cached=0`, Full VLM + DFlash2 + Tree Verify + `Affine8` KV)
+| Prompt | Input Tokens | Prefill Speed (TTFT) | Decode Speed | Needle Retrieval |
+| :--- | ---: | ---: | ---: | :---: |
+| Cold Short Code | `207` | **`320.8 t/s`** (`0.65 s`) | `24.9 t/s` *(512 tok)* | — |
+| Cold 1K | `1,152` | **`410.4 t/s`** (`2.81 s`) | `98.2 t/s` *(256 tok)* | — |
+| Cold 2K | `2,181` | **`436.3 t/s`** (`5.00 s`) | `90.7 t/s` *(256 tok)* | — |
+| Cold 4K Needle | `4,153` | **`424.1 t/s`** (`9.79 s`) | `35.3 t/s` *(256 tok)* | **`2/2` exact** |
+| Cold 8K Needle | `8,070` | **`420.5 t/s`** (`19.19 s`) | `41.5 t/s` *(256 tok)* | **`3/3` exact** |
+| Cold 16K Needle | `16,098` | **`410.2 t/s`** (`39.24 s`) | `35.9 t/s` *(256 tok)* | **`2/2` exact** |
+
+*4-way concurrent HTTP stress test (`in = 188, 556 [tail chunk], 1144, 2170` tokens): **`4/4` valid completions**, `0` server log errors, and clean unload back to `0 MB` (`21,759 MB → 0 MB`).*
+
+---
+
 ## Known Tradeoffs & Limitations
 
 - **Fixed 16-node tree verify bypasses adaptive depth shrinkage:** On the tested M6 NAX GPU, `M=16` verify fits in a single `RF=1` NAX tile (`~132–137 ms/cyc`, close to `M=8` at `~128 ms/cyc`), so spending all 16 slots on a primary chain + sibling branches consistently paid off on M6. However, on **non-NAX GPUs (M1–M4)** or workloads with very low acceptance ($\tau \lesssim 2$), forcing `M=16` instead of shrinking to `M=4–8` can be slower than stock adaptive 1D depth. You can disable tree verification at runtime with `OMLX_TREE_VERIFY=0` (or install `--stage 2` instead).
-- **Tight version & model coupling:** This patch set edits 9 files directly inside installed oMLX `0.8.7` (`+1,900 / -127` lines). Upstream oMLX upgrades will likely require rebasing; `apply.py` validates SHA-256 hashes before patching, scopes backups to the target install, and rolls back atomically on error. Benchmarks are specific to **Muse Glimmer 1.5 30B + DFlash2 INT4** with single-request cold-cache prompts; acceptance lengths ($\tau$) and speedups will vary on other models, heavy batching (`batch > 1` automatically falls back to stock 1D verify), or messy multi-file diffs.
+- **Tight version & model coupling:** This patch set edits 9 files directly inside installed oMLX `0.8.7` (`+2,033 / -129` lines). Upstream oMLX upgrades will likely require rebasing; `apply.py` validates SHA-256 hashes before patching, scopes backups to the target install, and rolls back atomically on error. Benchmarks are specific to **Muse Glimmer 1.5 30B + DFlash2 INT4** with single-request cold-cache prompts; acceptance lengths ($\tau$) and speedups will vary on other models, heavy batching (`batch > 1` automatically falls back to stock 1D verify), or messy multi-file diffs.
 - **Unsupported samplers & draft formats fall back to stock 1D:** Requests using `repetition_penalty`, grammar-constrained `response_format=json_object`, `xtc_probability > 0`, non-`SparseDraftQ` stochastic drafts, or `batch > 1` automatically route through stock 1D speculative verification without error.
 
 ---
 
 ## Verification & Safety Testing
 
-- **Modular kernel, cache, compatibility & installer suite ([`tests/verify_kernels_and_tree.py`](tests/verify_kernels_and_tree.py)) — verified on all 4 install modes (`11/11` on `--stage 3`, `6/11` + `5` skips on `--stage 2` & `--tree-only`, `3/11` + `8` skips on `--stage 1`, `0` failures):**
+- **Modular kernel, cache, compatibility & installer suite ([`tests/verify_kernels_and_tree.py`](tests/verify_kernels_and_tree.py)) — verified on all 4 install modes (`12/12` on `--stage 3`, `0` failures; all 4 `apply.py` modes + byte-exact reverts verified against reconstructed stock oMLX `0.8.7`):**
   1. `500 × 294`-row stress test on fused Metal `CenteredRMSNorm` kernels with finite tolerance assertions (`0/500` WAR race errors, `single/res ≤ 0.0156`, `prep ≤ 0.0312` = 1 BF16 ULP).
   2. Padded `PackedLinear` across `M = 1..300` (matvec, NAX skinny, tiled GEMM) + bit-exact `quantized_rows`.
   3. Fused `skinny_swiglu` across all `S ∈ {1, 2, 4, 8}` and `M ∈ [9..48]` (`max_diff < 0.01`).
@@ -204,6 +240,7 @@ Measured with identical BF16 KV cache and `--no-cache` cold prefix caches across
   9. Stochastic GPU tree verification across real `omlx.utils.sampling.make_sampler` routes (`nucleus`, `sparse`, `dense_minp`, `dense_temp`, `dense_combo`).
   10. Bounded per-segment `DraftVocabulary` (4-arg upstream constructor, padded-head `valid_vocab < head_rows` dense broadcast, 60 GPU + 15 CPU multi-script combinations, zero-copy aligned views, 32-entry LRU cap).
   11. `apply.py` fault-injection checks (atomic pre-validated revert, `--tree-only` vs Stage-3 conflict detection, `python -O` hash-mismatch rollback, cross-install backup isolation).
+  12. `oQ A8` + `512`-chunk prefill edge-case & leak checks: anti-silent-fallback `_a8_can_run` + `0.0005 < rel_rmse < 0.03` across `B=1/2` non-contiguous slices, tail chunks (`513` & `640`), `float16`/`bfloat16` dtype preservation, bit-exact `OMLX_A8_PREFILL=0` BF16-chunked fallback, padded `PackedLinear` rejection, `0`-byte active GPU growth over 20 repeated calls, and `weakref` GC verification.
 - **Stochastic sampling unbiasedness suite ([`tests/test_tree_stochastic_unbiased.py`](tests/test_tree_stochastic_unbiased.py)) — `6/6` passing on both `--stage 3` and `--tree-only`:**
   1. Ninth-token conditional bias regression (`P = Q = 5%`, `P = 10% / Q = 5%`, `P = 2% / Q = 20%`) across `L ∈ {9, 15}`, `MIN_CHAIN ∈ {8, L}`, and varied suffixes: deterministic inclusion invariance + 20,000-trial seeded Monte Carlo checks within pre-registered `4σ` bounds, plus greedy `p_main` preservation check.
   2. Filtration measurability sweep: 816 checks across `L ∈ {2, 8, 9, 15}` and `MIN_CHAIN ∈ {1, 4, 8, 12}` confirming inclusion of position `i` never depends on `d_i` or any later draw/row.

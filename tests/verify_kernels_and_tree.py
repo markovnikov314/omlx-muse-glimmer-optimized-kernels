@@ -769,6 +769,182 @@ def test_installer_fault_injection() -> str:
     return "PASS (atomic revert pre-check, --tree-only conflict detection, python -O safe)"
 
 
+def test_a8_chunked_prefill_and_memory_safety() -> str:
+    import os
+    import weakref
+
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+        apply_mlx_vlm_muse_glimmer_compat_patch,
+    )
+
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    from mlx_vlm.models.muse_glimmer import config as mg_cfg
+    from mlx_vlm.models.muse_glimmer import language as mg_lang
+
+    if not hasattr(mg_lang, "_a8_can_run"):
+        return "SKIP (Stage 2 A8 chunked prefill patch not installed)"
+    if not getattr(mg_lang, "_OQ_A8_AVAILABLE", False):
+        return "SKIP (oQ A8 NAX kernels unavailable on this GPU)"
+
+    mx.random.seed(123)
+    cfg = mg_cfg.TextConfig(
+        hidden_size=512,
+        intermediate_size=1024,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=128,
+        layer_types=["full_attention"],
+        layer_rope_theta=[500000.0],
+        vocab_size=1024,
+    )
+
+    def _quant_pack_mlp():
+        mlp = mg_lang.MLP(cfg)
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            lin = nn.QuantizedLinear(
+                getattr(mlp, name).weight.shape[1],
+                getattr(mlp, name).weight.shape[0],
+                bias=False,
+                group_size=64,
+                bits=4,
+                mode="affine",
+            )
+            lin.scales = lin.scales.astype(mx.bfloat16)
+            lin.biases = lin.biases.astype(mx.bfloat16)
+            mx.eval(lin.weight, lin.scales, lin.biases)
+            setattr(mlp, name, lin)
+        g, u = pl._pack([mlp.gate_proj, mlp.up_proj])
+        mlp.gate_proj, mlp.up_proj = g, u
+        mlp.down_proj = pl._pack([mlp.down_proj])[0]
+        return mlp
+
+    def _quant_pack_attn():
+        attn = mg_lang.Attention(cfg, 0)
+        for name in ("q_proj", "k_proj", "v_proj", "gate_proj", "o_proj"):
+            orig = getattr(attn, name)
+            lin = nn.QuantizedLinear(
+                orig.weight.shape[1],
+                orig.weight.shape[0],
+                bias=False,
+                group_size=64,
+                bits=4,
+                mode="affine",
+            )
+            lin.scales = lin.scales.astype(mx.bfloat16)
+            lin.biases = lin.biases.astype(mx.bfloat16)
+            mx.eval(lin.weight, lin.scales, lin.biases)
+            setattr(attn, name, lin)
+        q, k, v, g = pl._pack([attn.q_proj, attn.k_proj, attn.v_proj, attn.gate_proj])
+        attn.q_proj, attn.k_proj, attn.v_proj, attn.gate_proj = q, k, v, g
+        attn.o_proj = pl._pack([attn.o_proj])[0]
+        return attn
+
+    mlp = _quant_pack_mlp()
+    attn = _quant_pack_attn()
+
+    def _rel_rmse(a: mx.array, b: mx.array) -> float:
+        d = a.astype(mx.float32) - b.astype(mx.float32)
+        return float(
+            mx.sqrt(mx.mean(d * d))
+            / (mx.sqrt(mx.mean(a.astype(mx.float32) ** 2)) + 1e-8)
+        )
+
+    prev_env = os.environ.get("OMLX_A8_PREFILL")
+    try:
+        # 1. MLP parity across B=1, B=2 non-contiguous slices, tail <32 (513), tail >=32 (640), fp16
+        for shape, dtype in (
+            ((1, 128, 512), mx.bfloat16),
+            ((1, 513, 512), mx.bfloat16),
+            ((1, 640, 512), mx.bfloat16),
+            ((2, 700, 512), mx.bfloat16),
+            ((1, 128, 512), mx.float16),
+        ):
+            x = (mx.random.normal(shape) * 0.1).astype(dtype)
+            mx.eval(x)
+            os.environ["OMLX_A8_PREFILL"] = "0"
+            y_bf16 = mlp(x)
+            os.environ["OMLX_A8_PREFILL"] = "1"
+            assert mg_lang._a8_can_run(
+                x, mlp.gate_proj, mlp.up_proj, mlp.down_proj
+            ), f"MLP _a8_can_run unexpectedly False for {shape} {dtype}"
+            y_a8 = mlp(x)
+            mx.eval(y_bf16, y_a8)
+            assert y_a8.shape == y_bf16.shape == shape, (y_a8.shape, shape)
+            assert y_a8.dtype == dtype, f"dtype drift: {y_a8.dtype} != {dtype}"
+            rel = _rel_rmse(y_bf16, y_a8)
+            assert 0.0005 < rel < 0.03, f"MLP A8 rel_rmse out of range (silent fallback or drift?) for {shape} {dtype}: {rel}"
+
+        # 2. BF16 chunked fallback (OMLX_A8_PREFILL=0) matches direct _call_bf16
+        os.environ["OMLX_A8_PREFILL"] = "0"
+        x640 = (mx.random.normal((2, 640, 512)) * 0.1).astype(mx.bfloat16)
+        mx.eval(x640)
+        y_chunk_bf16 = mlp(x640)
+        y_direct_bf16 = mlp._call_bf16(x640)
+        mx.eval(y_chunk_bf16, y_direct_bf16)
+        assert float(mx.max(mx.abs(y_chunk_bf16 - y_direct_bf16))) == 0.0
+
+        # 3. Attention parity (B=1 L=128, B=2 L=256, fp16) + tree_ctx bypass check
+        for shape, dtype in (
+            ((1, 128, 512), mx.bfloat16),
+            ((2, 256, 512), mx.bfloat16),
+            ((1, 128, 512), mx.float16),
+        ):
+            x = (mx.random.normal(shape) * 0.1).astype(dtype)
+            mx.eval(x)
+            os.environ["OMLX_A8_PREFILL"] = "0"
+            y_bf16 = attn(x, mask="causal")
+            os.environ["OMLX_A8_PREFILL"] = "1"
+            assert mg_lang._a8_can_run(
+                x, attn.q_proj, attn.k_proj, attn.v_proj, attn.gate_proj, attn.o_proj
+            ), f"Attn _a8_can_run unexpectedly False for {shape} {dtype}"
+            y_a8 = attn(x, mask="causal")
+            mx.eval(y_bf16, y_a8)
+            assert y_a8.shape == y_bf16.shape == shape
+            assert y_a8.dtype == dtype, f"Attn dtype drift: {y_a8.dtype} != {dtype}"
+            rel = _rel_rmse(y_bf16, y_a8)
+            assert 0.0005 < rel < 0.03, f"Attn A8 rel_rmse out of range for {shape} {dtype}: {rel}"
+
+        # 4. Padded PackedLinear must NOT route through A8
+        os.environ["OMLX_A8_PREFILL"] = "1"
+        raw = nn.QuantizedLinear(512, 500, bias=False, group_size=64, bits=4, mode="affine")
+        raw.scales = raw.scales.astype(mx.bfloat16)
+        raw.biases = raw.biases.astype(mx.bfloat16)
+        mx.eval(raw.weight, raw.scales, raw.biases)
+        padded = pl.pack_arrays_padded(raw.weight, raw.scales, raw.biases)
+        x_chk = mx.zeros((1, 128, 512), dtype=mx.bfloat16)
+        assert not mg_lang._a8_can_run(x_chk, padded), "Padded PackedLinear must not enter A8"
+
+        # 5. Memory leak & GC check: 20 repeated calls -> 0 active memory growth + weakref freed
+        x_rep = (mx.random.normal((1, 640, 512)) * 0.1).astype(mx.bfloat16)
+        mx.eval(x_rep)
+        mx.eval(mlp(x_rep), attn(x_rep, mask="causal"))
+        gc.collect()
+        mx.clear_cache()
+        mem0 = mx.get_active_memory()
+        for _ in range(20):
+            y1 = mlp(x_rep)
+            y2 = attn(x_rep, mask="causal")
+            mx.eval(y1, y2)
+            del y1, y2
+        gc.collect()
+        mx.clear_cache()
+        mem1 = mx.get_active_memory()
+        assert mem1 == mem0, f"Active GPU memory grew across 20 A8 prefills: {mem0} -> {mem1}"
+
+        ref_gate = weakref.ref(mlp.gate_proj)
+        del mlp, attn, x_rep, padded, raw, x_chk
+        gc.collect()
+        assert ref_gate() is None, "A8 view cache leaked reference to PackedLinear!"
+    finally:
+        if prev_env is None:
+            os.environ.pop("OMLX_A8_PREFILL", None)
+        else:
+            os.environ["OMLX_A8_PREFILL"] = prev_env
+
+    return "PASS (B=1/2 non-contig, tail=513/640, fp16/bf16, padded guard, 0-byte leak & GC clean)"
+
+
 TESTS = [
     ("CenteredRMSNorm WAR race & accuracy", test_centered_rmsnorm_war_race),
     ("Padded PackedLinear & quantized_rows", test_padded_packed_linear),
@@ -781,6 +957,7 @@ TESTS = [
     ("Stochastic GPU tree verify routes (oMLX sampler)", test_stochastic_tree_verify_routes),
     ("DraftVocabulary bounded cap & padded head", test_draft_vocabulary_bounded_and_padded_head),
     ("Installer apply.py fault-injection checks", test_installer_fault_injection),
+    ("A8 + 512-chunk prefill edge cases & leak check", test_a8_chunked_prefill_and_memory_safety),
 ]
 
 

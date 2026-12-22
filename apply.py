@@ -37,7 +37,7 @@ MANIFEST: dict[str, tuple[str, str]] = {
     "patches/qwen35_packed_linear.py": ("9ffa309fc185fc4b", "63a318f05d39ffd8"),
     "patches/mlx_vlm_muse_glimmer_compat/vendor/mlx_vlm/models/muse_glimmer/language.py": (
         "47ffa08711370990",
-        "55cbc7d379e5fd22",
+        "9ac09da7c9d95ad0",
     ),
     "speculative/dflash/variants.py": ("7aefa53940948751", "11cb560d854f145e"),
     "speculative/dflash/depth.py": ("3db75d4056c346fe", "745207bfe0c9994c"),
